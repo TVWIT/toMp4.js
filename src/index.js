@@ -46,6 +46,12 @@ import { thumbnail, thumbnails, registerSource, ImageResult } from './thumbnail.
 import { Mp3Encoder, encodeMp3, audioToMp3, streamMp3, hlsAudioToMp3, Mp3Result } from './mp3/index.js';
 import { streamFmp4SeparateAudio, streamHlsToMp4 } from './stream/mp4.js';
 import { ArrayBufferTarget, FileSystemWritableTarget, canStreamToDisk, pickDownloadTarget } from './stream/target.js';
+// Described downloads (audio description muxed in the browser, streamed to disk)
+import { createDescribedDownload, describedDownloadSupport, planCues } from './described/index.js';
+import { openSaveTarget, saveKind, SaveError } from './stream/save.js';
+import { StreamMp4Writer } from './stream/mp4-writer.js';
+import { DownloadError } from './stream/fetch.js';
+import { UnsupportedMediaError } from './stream/ts-demux.js';
 
 /**
  * Result object returned by toMp4()
@@ -376,11 +382,20 @@ toMp4.RemoteMp4 = RemoteMp4;
 toMp4.RemoteMp4Error = RemoteMp4Error;
 
 // Version (injected at build time for dist, read from package.json for ESM)
-toMp4.version = '1.9.0';
+toMp4.version = '1.10.0';
 
 // Export
 export {
   toMp4,
+  createDescribedDownload,
+  describedDownloadSupport,
+  planCues,
+  openSaveTarget,
+  saveKind,
+  SaveError,
+  StreamMp4Writer,
+  DownloadError,
+  UnsupportedMediaError,
   Mp4Result,
   convertTsToMp4,
   convertTsToMp4WithSeparateAudio,

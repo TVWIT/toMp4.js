@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>save targets in a frame</title>
+<script type="module">
+import { openSaveTarget, saveKind } from '/src/index.js';
+let r;
+try {
+  const t = await openSaveTarget({ suggestedName: 'x.mp4' });
+  await t.write(new Uint8Array(1000));
+  await t.close();
+  const size = (await t.handle.getFile()).size;
+  await t.dispose?.();
+  r = [saveKind(), t.kind, size];
+} catch (e) { r = [saveKind(), String(e)]; }
+parent.postMessage(r, '*');
+</script>

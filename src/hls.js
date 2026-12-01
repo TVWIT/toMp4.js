@@ -136,6 +136,10 @@ function parsePlaylistText(text, baseUrl) {
   const audioRenditions = [];
   const segments = [];
   let initSegmentUrl = null;
+  let encryption = null;
+  let discontinuity = false;
+  let gap = false;
+  let byteRange = null;
   let currentDuration = 0;
   let runningTime = 0;
   const isMaster = lines.some(l => l.startsWith('#EXT-X-STREAM-INF'));
@@ -208,6 +212,15 @@ function parsePlaylistText(text, baseUrl) {
       }
     }
 
+    // Per-segment state (read by the streaming sources)
+    if (line === '#EXT-X-DISCONTINUITY') discontinuity = true;
+    if (line === '#EXT-X-GAP') gap = true;
+    if (line.startsWith('#EXT-X-KEY:')) {
+      const method = line.match(/METHOD=([^,]+)/)?.[1];
+      encryption = !method || method === 'NONE' ? null : method;
+    }
+    if (line.startsWith('#EXT-X-BYTERANGE:')) byteRange = line.substring(17).trim();
+
     // Parse segment duration
     if (line.startsWith('#EXTINF:')) {
       const match = line.match(/#EXTINF:([\d.]+)/);
@@ -223,13 +236,22 @@ function parsePlaylistText(text, baseUrl) {
           currentDuration,
           runningTime
         ));
+        const added = segments[segments.length - 1];
+        if (discontinuity) added.discontinuity = true;
+        if (gap) added.gap = true;
+        if (encryption) added.encryption = encryption;
+        if (byteRange) added.byteRange = byteRange;
+        discontinuity = false;
+        gap = false;
+        byteRange = null;
         runningTime += currentDuration;
         currentDuration = 0;
       }
     }
   }
 
-  return { variants, iframeVariants, audioRenditions, segments, initSegmentUrl };
+  const ended = lines.includes('#EXT-X-ENDLIST') || lines.includes('#EXT-X-PLAYLIST-TYPE:VOD');
+  return { variants, iframeVariants, audioRenditions, segments, initSegmentUrl, ended };
 }
 
 /**

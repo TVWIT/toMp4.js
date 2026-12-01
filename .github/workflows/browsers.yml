@@ -1,0 +1,62 @@
+name: Browsers
+
+# Described downloads in real browsers (their own AAC encoders, storage and players).
+on:
+  pull_request:
+    paths:
+      - 'src/described/**'
+      - 'src/stream/**'
+      - 'src/mp3/**'
+      - 'tests/described/**'
+      - '.github/workflows/browsers.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  described:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, browser: chrome }
+          - { os: macos-latest, browser: safari }
+          - { os: macos-latest, browser: webkit }
+          - { os: macos-latest, browser: firefox }
+          - { os: windows-latest, browser: msedge }
+          - { os: windows-latest, browser: chrome }
+          - { os: windows-latest, browser: firefox }
+          - { os: ubuntu-latest, browser: chrome }
+          - { os: ubuntu-latest, browser: firefox }
+          - { os: macos-latest, browser: chrome, seconds: 14400 }
+          - { os: windows-latest, browser: msedge, seconds: 14400 }
+          - { os: macos-latest, browser: safari, seconds: 3600 }
+          - { os: windows-latest, browser: firefox, seconds: 3600 }
+    name: ${{ matrix.browser }} on ${{ matrix.os }}${{ matrix.seconds && format(' ({0} s)', matrix.seconds) || '' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install ffmpeg
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update && sudo apt-get install -y ffmpeg ;;
+            macOS) brew install ffmpeg ;;
+            Windows) choco install ffmpeg -y --no-progress ;;
+          esac
+      - name: Install the browser
+        run: |
+          if [ "${{ matrix.browser }}" = safari ]; then sudo safaridriver --enable; else
+            npm i --no-save playwright@1.62.1
+            case "${{ matrix.browser }}" in firefox|webkit) npx playwright install --with-deps ${{ matrix.browser }} ;; esac
+          fi
+      - name: Run
+        run: node tests/described/browser.mjs ${{ matrix.browser }} ${{ matrix.seconds || 60 }}
