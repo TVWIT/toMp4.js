@@ -80,7 +80,7 @@ class Mp4Track {
     let i = 0, dts = this.shift, tt = 0, ttLeft = stts.n ? v.getUint32(stts.at) : 0;
     let ct = 0, ctLeft = ctts?.n ? v.getUint32(ctts.at) : 0;
     // a composition offset far from those on both sides of it is damaged: the one before it stands in
-    const far = 2 * this.timescale, raw = (k) => v.getInt32(ctts.at + k * 8 + 4);
+    const far = Math.max(2 * this.timescale, 4 * (stts.n ? v.getUint32(stts.at + 4) : 0)), raw = (k) => v.getInt32(ctts.at + k * 8 + 4);
     let lastOffset = null;
     const offset = (k) => {
       const x = raw(k);

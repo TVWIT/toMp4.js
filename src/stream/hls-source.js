@@ -55,13 +55,17 @@ function inPlace(audio) {
 const CONFIRM = 3;
 
 /**
- * Video timestamps that fit their neighbours. A frame whose decode time does not follow the frame
- * before it counts only when at least two of the next three follow it; otherwise its timestamp was
- * damaged and it takes its place in the sequence. A presentation time far from its decode time is
- * damaged too. `push` holds frames back while their followers are still to come.
+ * Video timestamps that fit their neighbours. A frame whose decode time jumps from the frame before
+ * it is damaged when the frames after it carry on from the frame before (not from it): then it takes
+ * its place in the sequence. Otherwise the jump is real (a gap, a slide held for seconds, a
+ * discontinuity). A presentation time far from its decode time is damaged too. `push` holds frames
+ * back while their followers are still to come.
  */
 export function videoTimes() {
   let prev = null, delta = 3003, cto = 0, held = [];
+  const tol = () => Math.max(CLOCK / 2, delta / 2);
+  /** How many of `next` carry on from a frame at `from` (`skip` frames before the first of them). */
+  const carry = (next, from, skip, step = delta) => next.filter((x, m) => Math.abs(x.dts - (from + (m + skip) * step)) < Math.max(CLOCK / 2, step / 2)).length;
   const self = {
     repaired: 0,
     reset() { prev = null; },
@@ -73,19 +77,28 @@ export function videoTimes() {
       for (let j = 0; j < list.length; j++) {
         const v = list[j];
         const next = list.slice(j + 1, j + 1 + CONFIRM);
-        const fits = (x, m, from) => Math.abs(x.dts - (from + (m + 1) * delta)) < CLOCK / 2;
         const d = prev === null ? 0 : v.dts - prev;
-        const odd = prev === null ? next.length >= 2 && next.filter((x, m) => fits(x, m, v.dts)).length < 2 && next.slice(1).every((x, m) => fits(x, m, next[0].dts))
-          : d < -JUMP_BACK || d > CLOCK;
-        if (odd && next.length < CONFIRM && !final) { held = list.slice(j); break; }
-        if (odd && (prev === null || next.filter((x, m) => fits(x, m, v.dts)).length < Math.min(2, next.length) || !next.length)) {
-          const keep = Math.abs(v.pts - v.dts) < 2 * CLOCK ? v.pts - v.dts : cto;
-          v.dts = prev === null ? next[0].dts - delta : prev + delta;
+        const jump = prev === null || d < -JUMP_BACK || d > Math.max(CLOCK, 2 * delta) + tol();
+        if (jump && next.length < CONFIRM && !final) { held = list.slice(j); break; }
+        let damaged = false, at = null;
+        if (jump && prev === null) { // the first frame: against the steps of the ones after it
+          const step = next.length >= 2 ? (next.at(-1).dts - next[0].dts) / (next.length - 1) : null;
+          if (step > 0 && carry(next, next[0].dts, 0, step) === next.length && Math.abs(next[0].dts - v.dts - step) > Math.max(CLOCK / 2, step)) {
+            damaged = true; at = next[0].dts - step;
+          }
+        } else if (jump) {
+          const old = carry(next, prev, 2), own = carry(next, v.dts, 1);
+          damaged = next.length ? old >= Math.min(2, next.length) && old > own : d < -JUMP_BACK || d > JUMP_AHEAD; // (the last frame: only a far one)
+          at = prev + delta;
+        }
+        if (damaged) {
+          const keep = Math.abs(v.pts - v.dts) < 2 * CLOCK + 3 * delta ? v.pts - v.dts : cto;
+          v.dts = at;
           v.pts = v.dts + keep;
           self.repaired++;
         }
-        if (Math.abs(v.pts - v.dts) >= 2 * CLOCK) { v.pts = v.dts + cto; self.repaired++; } else cto = v.pts - v.dts;
-        if (prev !== null && v.dts - prev > 0 && v.dts - prev < CLOCK) delta = v.dts - prev;
+        if (Math.abs(v.pts - v.dts) >= 2 * CLOCK + 3 * delta) { v.pts = v.dts + cto; self.repaired++; } else cto = v.pts - v.dts;
+        if (prev !== null && v.dts - prev > 0 && v.dts - prev <= JUMP_AHEAD) delta = v.dts - prev;
         prev = v.dts;
         out.push(v);
       }
@@ -215,7 +228,7 @@ export class HlsTsSource {
       const outV = [], outA = [];
       for (const s of video) {
         const step = lastDts === null ? 0 : s.dts - base - lastDts;
-        if (step > 0 && step < CLOCK) delta = step;
+        if (step > 0 && step <= JUMP_AHEAD) delta = step; // (below 1 fps a frame lasts seconds)
         lastDts = s.dts - base;
         const { sps, pps, params } = s;
         videoEnd = Math.max(videoEnd, s.pts - base + delta);

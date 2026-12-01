@@ -320,6 +320,44 @@ test('video times: a jump counts when the next frames follow it', () => {
   assert.ok(run([...seq(3), ...seq(3, 3 * D)]).every((x) => x[1] === D));
 });
 
+test('slides: below 1 fps and a real gap in the picture keep their times', ffmpeg, async () => {
+  const BEEP = "aevalsrc='0.4*sin(2*PI*1000*t)*lt(mod(t,1),0.08)':s=48000:d=24";
+  const x264 = (bf) => ['-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', ...(bf ? ['-bf', '2', '-g', '12'] : ['-g', '1'])];
+  const pictures = (args) => ['-f', 'lavfi', '-i', `color=c=0x202020:s=160x90:${args}:d=24`, '-f', 'lavfi', '-i', BEEP];
+  const cases = [['0.2', 'r=0.2', []], ['0.5', 'r=0.5', []], ['1', 'r=1', []], ['2', 'r=2', []], ['3', 'r=3', []], ['4', 'r=4', []],
+    ['gap', 'r=30', ['-vf', "select='not(between(t,10,11.5))'", '-fps_mode', 'vfr']]];
+  const times = (file) => execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', file]).toString().trim().split('\n').map((l) => parseFloat(l)).filter(Number.isFinite).sort((x, y) => x - y);
+  const near = (got, want, label) => {
+    assert.equal(got.length, want.length, label);
+    got.forEach((t, i) => assert.ok(Math.abs(t - got[0] - (want[i] - want[0])) < 0.01, `${label}: frame ${i} ${t - got[0]} s after the first, not ${want[i] - want[0]}`));
+  };
+  for (const [label, rate, extra] of cases) {
+    const d = p(`slides-${label}`);
+    mkdirSync(d);
+    M.ff([...pictures(rate), ...extra, ...x264(false), '-c:a', 'aac', '-shortest', '-f', 'hls', '-hls_time', '4', '-hls_list_size', '0', '-hls_playlist_type', 'vod', '-hls_segment_filename', join(d, 's%03d.ts'), join(d, 'media.m3u8')]);
+    const segs = readdirSync(d).filter((f) => f.endsWith('.ts')).sort();
+    // (without the service table, which crashes some static ffprobe builds)
+    const all = Buffer.concat(segs.map((f) => readFileSync(join(d, f))));
+    writeFileSync(join(d, 'all.ts'), Buffer.concat(Array.from({ length: all.length / 188 }, (_, i) => all.subarray(i * 188, i * 188 + 188)).filter((k) => (((k[1] & 31) << 8) | k[2]) !== 17)));
+    const want = times(join(d, 'all.ts'));
+    const src = await new HlsTsSource(`${srv.url}/slides-${label}/media.m3u8`).open();
+    const got = [];
+    for await (const b of src.batches()) got.push(...b.video.map((v) => v.pts / 90000));
+    near(got.sort((x, y) => x - y), want, `HLS ${label}`);
+    assert.deepEqual(src.warnings, [], label);
+    const { file, r } = await make({ source: `${srv.url}/slides-${label}/media.m3u8`, mode: 'described' });
+    assert.ok(Math.abs(r.seconds - 24) < 0.1, `HLS ${label}: ${r.seconds} s`);
+    near(M.frames(file).map((x) => x.t), want, `HLS ${label} file`);
+  }
+  // an MP4 at 0.5 fps with B-frames: composition offsets of seconds are real
+  M.ff([...pictures('r=0.5'), ...x264(true), '-c:a', 'aac', '-shortest', p('slides.mp4')]);
+  const { file, r } = await make({ source: `${srv.url}/slides.mp4`, mode: 'described' });
+  assert.ok(Math.abs(r.seconds - 24) < 0.1, `MP4: ${r.seconds} s`);
+  assert.deepEqual(r.warnings, []);
+  assert.equal(M.decodeErrors(file), '');
+  near(M.frames(file).map((x) => x.t), times(p('slides.mp4')), 'MP4');
+});
+
 test('MP4: one damaged composition offset does not set the length of the file', ffmpeg, async () => {
   const bad = Buffer.from(readFileSync(p('a.mp4')));
   const at = bad.indexOf('ctts', 0, 'latin1');
