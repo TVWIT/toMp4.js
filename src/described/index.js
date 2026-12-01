@@ -390,13 +390,13 @@ export async function createDescribedDownload(o) {
       }
     };
     let lastTurn = performance.now();
-    const breathe = async () => { if (performance.now() - lastTurn > 30) { await yieldToPage(); lastTurn = performance.now(); } };
+    const breathe = async (ms = 30) => { if (performance.now() - lastTurn > ms) { await yieldToPage(); lastTurn = performance.now(); } };
     const mixIn = async (blocks) => {
       for (const b of blocks) {
         for (const out of await mixer.push(b)) if (out[0].length) await enc.push(out);
         await writeEncoded(enc.take());
         throwIfAborted(signal);
-        await breathe();
+        await breathe(250); // (a long gap; a turn costs too much for every block)
       }
     };
     const feed = async (frames) => {
@@ -478,7 +478,7 @@ export async function createDescribedDownload(o) {
         if (dec) await mixIn(align.map(dec.take()));
         if (run.length) audioEnd = a1 ? a1.t : clock.time + clock.frameSeconds;
         throwIfAborted(signal);
-        await breathe();
+        await breathe(250);
       }
     };
     for await (const batch of source.batches(signal)) {
