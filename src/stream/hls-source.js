@@ -1,0 +1,238 @@
+/**
+ * An HLS VOD stream (muxed H.264 + AAC/MP3 MPEG-TS segments) as a timed sample
+ * source for long downloads: segments are fetched in parallel and demuxed in
+ * order, one at a time, on one timeline.
+ *
+ * Times are media timestamps, not summed #EXTINF. Zero is the earliest first
+ * timestamp in the first segment (what hls.js shows as 0:00), or
+ * `options.origin` (seconds on the stream's own clock). A discontinuity starts
+ * where the video before it ended.
+ *
+ * @module stream/hls-source
+ */
+import { HlsStream, parsePlaylistText, resolveAudioRendition } from '../hls.js';
+import { fetchBytes, prefetchOrdered, DownloadError } from './fetch.js';
+import { TsDemuxer, UnsupportedMediaError } from './ts-demux.js';
+import { avcSampleEntry, aacConfig } from './mp4-writer.js';
+
+const CLOCK = 90000;
+/** A step in decode times larger than this, with no #EXT-X-DISCONTINUITY, is treated as one. */
+const JUMP_BACK = 0.5 * CLOCK, JUMP_AHEAD = 10 * CLOCK;
+
+function isTs(b) {
+  for (let i = 0; i < 188 && i < b.length; i++) if (b[i] === 0x47 && (i + 188 >= b.length || b[i + 188] === 0x47)) return true;
+  return false;
+}
+
+/** The frame duration of a constant-rate run of decode times, or null. */
+export function frameSeconds(dts) {
+  if (dts.length < 10) return null;
+  const mean = (dts[dts.length - 1] - dts[0]) / (dts.length - 1);
+  return mean > 1 / 130 && mean < 1 / 4 && dts.every((t, i) => i === 0 || Math.abs(t - dts[i - 1] - mean) < 0.0011) ? mean : null;
+}
+
+export class HlsTsSource {
+  /**
+   * @param {string} url master or media playlist
+   * @param {object} [o] - { quality: 'highest'|'lowest'|bandwidth|'WxH', origin, fetch, concurrency, retries, stallMs, backoffMs }
+   */
+  constructor(url, o = {}) {
+    this.url = url;
+    this.o = o;
+    this.warnings = [];
+  }
+
+  _get(url, signal) {
+    const { fetch, retries, stallMs, backoffMs } = this.o;
+    return fetchBytes(url, { fetch, retries, stallMs, backoffMs, signal });
+  }
+
+  async open(signal) {
+    const text = async (u) => new TextDecoder().decode((await this._get(u, signal)).bytes);
+    let mediaUrl = this.url;
+    let pl = parsePlaylistText(await text(mediaUrl), mediaUrl);
+    if (pl.variants.length) {
+      const stream = new HlsStream(this.url, pl.variants);
+      stream.audioRenditions = pl.audioRenditions;
+      stream.select(this.o.quality || 'highest');
+      const v = stream.selected;
+      const audio = resolveAudioRendition(stream, v);
+      if (audio && v.audioGroup && audio.url !== v.url) {
+        throw new UnsupportedMediaError('This stream keeps its audio in a separate rendition, which described downloads do not support yet.');
+      }
+      this.bandwidth = v.bandwidth;
+      mediaUrl = v.url;
+      pl = parsePlaylistText(await text(mediaUrl), mediaUrl);
+    }
+    if (!pl.segments.length) throw new UnsupportedMediaError('The playlist has no segments.');
+    if (pl.initSegmentUrl) throw new UnsupportedMediaError('This stream uses fMP4 segments, which described downloads do not support yet.');
+    if (!pl.ended) throw new UnsupportedMediaError('The event is still live. Download it when it has ended.');
+    if (pl.segments.some((s) => s.encryption)) throw new UnsupportedMediaError('The stream is encrypted.');
+    if (pl.segments.some((s) => s.gap)) throw new UnsupportedMediaError('The stream has missing segments (#EXT-X-GAP).');
+    this.segments = pl.segments.map((s) => ({ ...s, range: null }));
+    let nextByte = 0;
+    for (const s of this.segments) {
+      if (!s.byteRange) { nextByte = 0; continue; }
+      const [len, at] = s.byteRange.split('@').map(Number);
+      const from = Number.isFinite(at) ? at : nextByte;
+      s.range = [from, from + len - 1];
+      nextByte = from + len;
+    }
+    this.duration = this.segments.reduce((n, s) => n + s.duration, 0);
+
+    this._first = (await this._segment(this.segments[0], signal));
+    const { video, audio, demux } = this._probe(this._first);
+    if (!demux.hasPmt) throw new UnsupportedMediaError('The segments are not MPEG-TS.');
+    if (!video.length && !audio.length) throw new UnsupportedMediaError('The first segment has no H.264 video and no AAC or MP3 audio.');
+    this.video = video.length ? { timescale: CLOCK } : null;
+    this.frameSeconds = frameSeconds(video.map((s) => s.dts / CLOCK));
+    // a stream can announce audio that starts in a later segment
+    const a = audio[0] || (demux.audioPid >= 0 ? await this._findAudio(signal) : null);
+    this.audio = a ? {
+      codec: a.codec, sampleRate: a.sampleRate, channels: a.channels, samplesPerFrame: a.samples,
+      config: a.codec === 'aac' ? aacConfig(a) : null,
+    } : null;
+    if (a?.codec === 'aac' && a.channels === 0) throw new UnsupportedMediaError('The AAC channel layout is not supported.');
+    const min = (list) => list.reduce((m, s) => Math.min(m, s.pts), Infinity);
+    this._base = this.o.origin !== undefined ? this.o.origin * CLOCK : Math.min(min(video), min(audio));
+    this.origin = this._base / CLOCK;
+    return this;
+  }
+
+  _probe(bytes) {
+    const demux = new TsDemuxer();
+    demux.push(bytes);
+    demux.flush();
+    return { ...demux.take(), demux };
+  }
+
+  async _findAudio(signal) {
+    for (const s of this.segments.slice(1, 20)) {
+      const { audio } = this._probe(await this._segment(s, signal));
+      if (audio.length) return audio[0];
+    }
+    return null;
+  }
+
+  async _segment(s, signal) {
+    const { fetch, retries, stallMs, backoffMs } = this.o;
+    const { bytes } = await fetchBytes(s.url, { fetch, retries, stallMs, backoffMs, signal, range: s.range || undefined });
+    if (!isTs(bytes)) throw new DownloadError(`Not an MPEG-TS segment: ${s.url}`, { code: 'bad_segment', url: s.url });
+    return bytes;
+  }
+
+  /** Audio frames from `n` segments spread over the stream: an array of runs of consecutive frames. */
+  async sampleAudio(n, signal) {
+    if (!this.audio) return [];
+    const total = this.segments.length;
+    const picks = [...new Set(Array.from({ length: Math.min(n, total) }, (_, i) => Math.floor((i + 0.5) * total / Math.min(n, total))))];
+    const out = [];
+    for await (const bytes of prefetchOrdered(picks, (i, sig) => this._segment(this.segments[i], sig), { concurrency: this.o.concurrency || 6, signal })) {
+      out.push(this._probe(bytes).audio);
+    }
+    return out.filter((r) => r.length);
+  }
+
+  /**
+   * @returns {AsyncGenerator<{video: object[], audio: object[], bytes: number}>} one batch per segment, in
+   *   decode order. video: {data, pts, dts, duration, key, entryKey, entry()} in 90 kHz ticks from zero;
+   *   audio: {data, time, ...} in seconds from zero.
+   */
+  async *batches(signal) {
+    const demux = new TsDemuxer();
+    let base = this._base, rebase = false;
+    let lastDts = null, delta = 3003, videoEnd = 0, audioEnd = 0;
+    let pendingVideo = [], pendingAudio = []; // after a discontinuity, until its first picture is known
+    const emit = (video, audio) => {
+      const outV = [], outA = [];
+      for (const s of video) {
+        const step = lastDts === null ? 0 : s.dts - base - lastDts;
+        if (step > 0 && step < CLOCK) delta = step;
+        lastDts = s.dts - base;
+        const { sps, pps, params } = s;
+        videoEnd = Math.max(videoEnd, s.pts - base + delta);
+        outV.push({ data: s.data, pts: s.pts - base, dts: s.dts - base, duration: delta, key: s.key, params, sps, pps });
+      }
+      for (const f of audio) {
+        audioEnd = Math.max(audioEnd, f.pts - base);
+        outA.push({ ...f, time: (f.pts - base) / CLOCK });
+      }
+      return { video: outV, audio: outA };
+    };
+    /** Split a list at an untagged timestamp jump. */
+    const settle = (final) => {
+      if (!rebase) return;
+      if (this.video && !pendingVideo.length && !final) return;
+      const first = pendingVideo.length ? pendingVideo.reduce((m, s) => Math.min(m, s.pts), Infinity)
+        : pendingAudio.length ? pendingAudio[0].pts : null;
+      if (first === null) return;
+      base = first - Math.max(0, this.video ? videoEnd : audioEnd);
+      rebase = false;
+      lastDts = null;
+    };
+    const { concurrency = 6, maxAhead, maxBytes } = this.o;
+    const queue = this.segments.map((s, i) => ({ s, i }));
+    const load = async ({ s, i }, sig) => {
+      if (i === 0 && this._first) { const b = this._first; this._first = null; return { s, bytes: b }; }
+      return { s, bytes: await this._segment(s, sig) };
+    };
+    for await (const { s, bytes } of prefetchOrdered(queue, load, { concurrency, maxAhead, maxBytes, sizeOf: (r) => r.bytes.length, signal })) {
+      const ready = { video: [], audio: [] };
+      const move = (batch) => {
+        pendingVideo.push(...batch.video);
+        pendingAudio.push(...batch.audio);
+        if (rebase) settle(false);
+        if (rebase) return;
+        const r = emit(pendingVideo, pendingAudio);
+        pendingVideo = []; pendingAudio = [];
+        ready.video.push(...r.video);
+        ready.audio.push(...r.audio);
+      };
+      if (s.discontinuity) {
+        demux.flush();
+        move(demux.take());
+        if (rebase) { settle(true); move({ video: [], audio: [] }); }
+        demux.reset();
+        rebase = true;
+      }
+      demux.push(bytes);
+      const batch = demux.take();
+      if (!rebase && lastDts !== null && batch.video.length) {
+        // an untagged jump at the start of a segment
+        const k = batch.video.findIndex((v, j) => {
+          const prev = j ? batch.video[j - 1].dts - base : lastDts;
+          const d = v.dts - base - prev;
+          return d < -JUMP_BACK || d > JUMP_AHEAD;
+        });
+        if (k >= 0) {
+          const at = batch.video[k].dts;
+          const prevDts = k ? batch.video[k - 1].dts : lastDts + base;
+          const near = (p) => Math.abs(p - at) < Math.abs(p - prevDts);
+          this.warnings.push(`The timestamps jump near ${Math.round(Math.max(0, videoEnd) / CLOCK)} s without a discontinuity tag.`);
+          move({ video: batch.video.slice(0, k), audio: batch.audio.filter((a) => !near(a.pts)) });
+          rebase = true;
+          move({ video: batch.video.slice(k), audio: batch.audio.filter((a) => near(a.pts)) });
+          yield { ...ready, bytes: bytes.length };
+          continue;
+        }
+      }
+      move(batch);
+      yield { ...ready, bytes: bytes.length };
+    }
+    demux.flush();
+    const tail = demux.take();
+    pendingVideo.push(...tail.video);
+    pendingAudio.push(...tail.audio);
+    if (rebase) settle(true);
+    const r = emit(pendingVideo, pendingAudio);
+    if (r.video.length || r.audio.length) yield { ...r, bytes: 0 };
+    const end = Math.max(videoEnd, 0) / CLOCK;
+    if (this.video && Math.abs(end - this.duration) > Math.max(2, this.duration * 0.002)) {
+      this.warnings.push(`The video is ${end.toFixed(1)} s but the playlist lists ${this.duration.toFixed(1)} s.`);
+    }
+  }
+
+  /** Sample entry for a video sample (cached by the caller under its `key`). */
+  entryFor(s) { return avcSampleEntry(s.sps, s.pps); }
+  entryKey(s) { return [s.sps, ...s.pps].map((x) => x.join(',')).join('|'); }
+}

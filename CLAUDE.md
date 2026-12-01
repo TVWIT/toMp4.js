@@ -25,6 +25,7 @@ npm run test:mp4      # MP4 parser tests
 npm run test:av-sync  # A/V sync regression tests
 npm run test:mp4-clip # MP4-to-MP4 clipping tests
 npm run test:no-dynamic-import # src uses static imports only (dynamic import() breaks hosts that wrap their entry)
+npm run test:described # Described downloads on synthetic media; needs ffmpeg (tests/described/browser.mjs runs it in real browsers)
 npm run build         # Bundle for distribution
 npm run dev           # Local dev server on port 3000
 ```
@@ -41,6 +42,8 @@ src/
 ├── hls-clip.js           # HLS-to-HLS clipper (CMAF output with edit lists)
 ├── mp4-clip.js           # Standard MP4-to-MP4 clipper
 ├── thumbnail.js          # Video thumbnail extraction (browser-only); registerSource() lets the host supply frames for inputs the library can't decode
+├── described/            # Described downloads: cue plan, mixer, WebCodecs + calibration, driver
+├── stream/               # Streaming: fetch with retries, TS demuxer, HLS/MP4 sources, multi-track writer (co64), save targets
 ├── remote/               # On-demand HLS serving from remote MP4 files
 ├── fmp4/
 │   ├── index.js          # fMP4 module entry
@@ -86,6 +89,14 @@ Clip times are presentation times:
 - HLS downloads clip relative to the first downloaded video frame (`_clipFromFirstFrame`), not the earliest sample or the fMP4's absolute decode time.
 
 `tests/clip-sync.test.js` measures this on real encodes by content (frame MD5 / packet hash), not timestamps.
+
+### Described downloads
+
+`createDescribedDownload()` (`src/described/`) reads a source batch by batch and writes a multi-track MP4 to a `StreamTarget`:
+- The timeline is media timestamps (zero = the first one), never summed `#EXTINF`. Programme audio is laid out as one gapless run of frames, corrected whenever a frame's timestamp is 3/4 of a frame off, so errors can't accumulate.
+- A held picture is a longer gap between two frames: presentation and decode times after the hold point move by the hold, samples before it don't. Nothing is re-encoded.
+- Codec delays are measured, not assumed (`codecs.js`): a known AAC stream for the decoder, a pulse for the encoder. The result is the described track's edit list.
+- Any error or abort calls `target.abort()`. All voice clips are fetched before the first byte is written.
 
 ### HLS-to-HLS Clipping
 

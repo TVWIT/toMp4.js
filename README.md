@@ -150,6 +150,30 @@ unregister()
 
 &nbsp;
 
+### described downloads
+
+Put an audio description into a video in the browser: no server render, no video re-encode, streamed to disk.
+
+```js
+import { createDescribedDownload, describedDownloadSupport, openSaveTarget } from '@invintusmedia/tomp4'
+
+button.onclick = async () => {
+  const target = await openSaveTarget({ suggestedName: 'video.mp4' }) // first: the dialog needs the click
+  const result = await createDescribedDownload({
+    source: 'https://example.com/master.m3u8', // muxed H.264 + AAC TS, or an MP4 with byte ranges
+    mode: 'extended',                          // 'described' | 'dual' | 'extended' | 'audio' | 'extended-audio'
+    cues: [{ start: 12.5, pause: true, audioUrl: 'https://example.com/1.mp3' }],
+    target, signal, onProgress,
+  })
+  await target.save('video.mp4')
+}
+```
+
+- `pause: true` cues hold the picture while they play (`extended`); `pause: false` cues play over the ducked programme. `described` and `dual` keep the programme's timing, so they list the pausing cues in `result.omitted`.
+- The described track is AAC where the browser can encode it, else MP3. `describedDownloadSupport()` says which, in plain words.
+- Saves through the save dialog where there is one (Chrome, Edge), else through browser storage (Safari, Firefox). A failed or cancelled download is discarded.
+- Not supported: live, encrypted, fMP4 or separate-audio HLS; HEVC in TS; fragmented MP4.
+
 ### what it does
 
 remuxes video. no transcoding.

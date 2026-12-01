@@ -1,4 +1,93 @@
 declare module '@invintusmedia/tomp4' {
+  // ---- described downloads (audio description muxed in the browser, streamed to disk)
+
+  export interface DescribedCue {
+    id?: string;
+    /** Seconds on the media timeline */
+    start: number;
+    /** true: hold the picture at `start` while it plays (extended modes) */
+    pause?: boolean;
+    /** The voice clip (fetched with CORS, no credentials), or its bytes */
+    audioUrl?: string;
+    audio?: Uint8Array | ArrayBuffer;
+    /** Linear gain on top of the level matching */
+    gain?: number;
+  }
+  export type DescribedMode = 'described' | 'dual' | 'extended' | 'audio' | 'extended-audio';
+  export interface SaveTarget {
+    kind: 'file' | 'opfs' | 'memory';
+    position: number;
+    write(chunk: Uint8Array): Promise<void>;
+    writeAt(position: number, chunk: Uint8Array): Promise<void>;
+    close(): Promise<void>;
+    /** Discard everything written */
+    abort(): Promise<void>;
+    /** Hand the finished file to the viewer (nothing to do for 'file') */
+    save(name: string): Promise<void>;
+    /** 'opfs': delete the stored copy (after the browser has saved it) */
+    dispose?(): Promise<void>;
+  }
+  export interface DescribedProgress { phase: 'prepare' | 'media' | 'finish'; seconds: number; total: number; bytes: number; }
+  export interface DescribedOptions {
+    /** HLS playlist (muxed H.264 + AAC/MP3 TS) or MP4 (byte ranges) */
+    source: string;
+    cues: DescribedCue[];
+    target: SaveTarget;
+    /** Default 'extended' */
+    mode?: DescribedMode;
+    signal?: AbortSignal;
+    onProgress?(p: DescribedProgress): void;
+    /** HLS variant; default 'highest' ('lowest' for audio only) */
+    quality?: string | number;
+    /** HLS: the stream time (seconds) that is 0:00; default its first timestamp */
+    origin?: number;
+    /** Described track, bits per second. Default 160000 */
+    bitrate?: number;
+    /** 'match' (default): 1 dB above the programme's loudness; a number: fixed gain in dB */
+    voiceLevel?: 'match' | number;
+    mix?: { duck?: number; duckDown?: number; duckUp?: number; fade?: number; ceilingDb?: number };
+    plan?: { lead?: number; tail?: number; between?: number; spacing?: number };
+    /** ISO 639-2 */
+    language?: string;
+    audioCodec?: 'aac' | 'mp3';
+    concurrency?: number;
+    retries?: number;
+    stallMs?: number;
+    fetch?: typeof fetch;
+  }
+  export interface DescribedResult {
+    bytes: number;
+    bytesIn: number;
+    seconds: number;
+    audioCodec: 'aac' | 'mp3';
+    described: number;
+    held: number;
+    heldSeconds: number;
+    holds: { at: number; seconds: number }[];
+    omitted: { id?: string; start: number; reason: 'needs_pause' | 'after_end' | 'invalid' }[];
+    moved: { id?: string; start: number; by: number }[];
+    warnings: string[];
+    programmeLufs: number;
+    voiceLufs: number | null;
+  }
+  export interface DescribedSupport {
+    ok: boolean;
+    audio: 'aac' | 'mp3' | null;
+    save: 'file' | 'opfs' | 'memory';
+    problems: string[];
+    notes: string[];
+  }
+  /** Make a described file. Rejects (after discarding what was written) on failure or cancel. */
+  export function createDescribedDownload(options: DescribedOptions): Promise<DescribedResult>;
+  /** What this browser can do, in plain words */
+  export function describedDownloadSupport(o?: { sampleRate?: number; channels?: number }): Promise<DescribedSupport>;
+  /** Open a place to save to. Call it straight from the click. */
+  export function openSaveTarget(o: { suggestedName: string; mime?: string; estimatedBytes?: number; prefer?: 'file' | 'opfs' | 'memory'; memoryLimit?: number }): Promise<SaveTarget>;
+  export function saveKind(): 'file' | 'opfs' | 'memory';
+  export class SaveError extends Error { code: 'no_space' | 'write_failed' | 'too_large'; }
+  export class DownloadError extends Error { code: string; status?: number; url?: string; }
+  export class UnsupportedMediaError extends Error { code: 'unsupported_media'; }
+
   export interface Mp4Result {
     /** Raw MP4 data */
     data: Uint8Array;

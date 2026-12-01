@@ -76,10 +76,13 @@ export function windowFilterSubband(st, pcm, pos, out) {
   }
   st.off = (off + 480) & (HAN_SIZE - 1);
 
+  // cos((2i+1)(j-16)π/64) is even about j = 16 and odd about j = 48: fold 64 terms into 32
+  for (let m = 1; m <= 16; m++) y[16 + m] += y[16 - m];
+  for (let m = 17; m <= 31; m++) y[16 + m] -= y[80 - m];
   for (let i = 0; i < SBLIMIT; i++) {
     const f = FILTER[i];
     let s = 0;
-    for (let j = 0; j < 64; j++) s += f[j] * y[j];
+    for (let j = 16; j < 48; j++) s += f[j] * y[j];
     out[i] = s;
   }
 }

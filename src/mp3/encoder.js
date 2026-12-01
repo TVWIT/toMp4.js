@@ -34,18 +34,12 @@ class BitWriter {
 }
 
 // ── quantization: ix[i] = round( (|xr|·2^(-stepsize/4))^0.75 − 0.0946 ) ───────
-function quantize(xrabs, xrmax, stepsize, ix) {
-  const scale = Math.pow(2, -stepsize / 4);
-  if (Math.pow(xrmax * scale, 0.75) > 8192) return 16384; // stepsize too small
-  let max = 0;
-  for (let i = 0; i < GRANULE; i++) {
-    const t = xrabs[i] * scale;
-    let v = t <= 0 ? 0 : Math.floor(Math.pow(t, 0.75) - 0.0946 + 0.5);
-    if (v < 0) v = 0;
-    ix[i] = v;
-    if (v > max) max = v;
-  }
-  return max;
+// xr34 is |xr|^0.75, computed once per granule: the rate loop quantizes it many times.
+function quantize(xr34, xrmax34, stepsize, ix) {
+  const scale = Math.pow(2, -stepsize * 3 / 16);
+  if (xrmax34 * scale > 8192) return 16384; // stepsize too small
+  for (let i = 0; i < GRANULE; i++) ix[i] = (xr34[i] * scale + 0.4054) | 0;
+  return (xrmax34 * scale + 0.4054) | 0;
 }
 
 function ixMax(ix, begin, end) { let m = 0; for (let i = begin; i < end; i++) if (ix[i] > m) m = ix[i]; return m; }
@@ -228,7 +222,7 @@ export class Mp3Encoder {
       const half = count >> 1;
       let bit;
       const g = this;
-      if (quantize(g._xrabs, g._xrmax, next + half, ix) > 8192) bit = 100000;
+      if (quantize(g._xr34, g._xrmax34, next + half, ix) > 8192) bit = 100000;
       else { calcRunlen(ix, gi); bit = count1Bitcount(ix, gi); subdivide(gi, this.sfb); bigvTabSelect(ix, gi); bit += bigvBitcount(ix, gi); }
       if (bit < desired) count = half; else { next += half; count -= half; }
     } while (count > 1);
@@ -239,7 +233,7 @@ export class Mp3Encoder {
     let bits;
     if (maxBits < 0) gi.quantizerStepSize--;
     do {
-      while (quantize(this._xrabs, this._xrmax, ++gi.quantizerStepSize, ix) > 8192) { /* shrink */ }
+      while (quantize(this._xr34, this._xrmax34, ++gi.quantizerStepSize, ix) > 8192) { /* shrink */ }
       calcRunlen(ix, gi);
       bits = count1Bitcount(ix, gi);
       subdivide(gi, this.sfb);
@@ -250,11 +244,11 @@ export class Mp3Encoder {
   }
 
   _quantizeGranule(xr, ix, maxBits, gi) {
-    // precompute |xr|, max
-    this._xrabs = new Float64Array(GRANULE);
+    // precompute |xr|^0.75, max
+    const xr34 = this._xr34 || (this._xr34 = new Float64Array(GRANULE));
     let xrmax = 0;
-    for (let i = 0; i < GRANULE; i++) { const a = Math.abs(xr[i]); this._xrabs[i] = a; if (a > xrmax) xrmax = a; }
-    this._xrmax = xrmax;
+    for (let i = 0; i < GRANULE; i++) { const a = Math.abs(xr[i]); xr34[i] = Math.sqrt(a * Math.sqrt(a)); if (a > xrmax) xrmax = a; }
+    this._xrmax34 = Math.sqrt(xrmax * Math.sqrt(xrmax));
     if (xrmax === 0) { ix.fill(0); gi.big_values = 0; gi.count1 = 0; gi.part2_3_length = 0; gi.global_gain = 210; return; }
     // no scalefactors → part2_length = 0
     gi.quantizerStepSize = this._binSearchStep(ix, maxBits, gi);

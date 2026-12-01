@@ -1,0 +1,53 @@
+<!doctype html><meta charset="utf-8"><title>described downloads</title>
+<script type="module">
+import { createDescribedDownload, describedDownloadSupport, openSaveTarget } from '/src/index.js';
+
+/** Upload target: the finished file is read back from the real target and posted to the runner. */
+window.run = async ({ o, prefer, name, post }) => {
+  const t0 = performance.now();
+  const support = await describedDownloadSupport();
+  const target = await openSaveTarget({ suggestedName: name, prefer });
+  let peak = 0;
+  const r = await createDescribedDownload({ ...o, target, onProgress: () => { peak = Math.max(peak, performance.memory?.usedJSHeapSize || 0); } });
+  const ms = performance.now() - t0;
+  const file = target.kind === 'memory' ? target.blob : await target.handle.getFile();
+  if (post) await fetch(post, { method: 'POST', body: file });
+  const size = file.size;
+  await target.dispose?.();
+  return { r, support, kind: target.kind, ms, size, peakHeapMB: Math.round(peak / 1048576), ua: navigator.userAgent };
+};
+
+/** Cancel halfway: what is left in storage afterwards? */
+window.cancelled = async ({ o }) => {
+  const ctl = new AbortController();
+  const target = await openSaveTarget({ suggestedName: 'x.mp4', prefer: 'opfs' });
+  let error;
+  try {
+    await createDescribedDownload({ ...o, target, signal: ctl.signal, onProgress: (p) => { if (p.phase === 'media' && p.seconds > 5) ctl.abort(); } });
+  } catch (e) { error = e.name; }
+  const left = [];
+  const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('tomp4-downloads', { create: true });
+  for await (const n of dir.keys()) left.push(n);
+  return { error, state: target.state, left };
+};
+
+/** The file plays: seek around, and report what the element says. */
+window.play = async ({ url, times }) => {
+  const v = document.createElement('video');
+  v.crossOrigin = 'anonymous'; v.muted = true; v.preload = 'auto'; v.src = url;
+  document.body.append(v);
+  const wait = (e) => new Promise((res, rej) => { v.addEventListener(e, res, { once: true }); v.addEventListener('error', () => rej(new Error(v.error?.message || 'media error')), { once: true }); setTimeout(() => rej(new Error(`timeout ${e}`)), 15000); });
+  await wait('loadeddata');
+  const c = document.createElement('canvas'); c.width = 8; c.height = 8;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  const luma = [];
+  for (const t of times) {
+    v.currentTime = t; await wait('seeked');
+    await new Promise((r) => setTimeout(r, 120));
+    g.drawImage(v, 0, 0, 8, 8);
+    luma.push(g.getImageData(4, 4, 1, 1).data[0]);
+  }
+  return { duration: v.duration, luma };
+};
+window.ready = true;
+</script>
