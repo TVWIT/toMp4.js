@@ -19,6 +19,7 @@ import { HlsTsSource } from '../src/stream/hls-source.js';
 import { Mp4RangeSource } from '../src/stream/mp4-source.js';
 import { StreamMp4Writer } from '../src/stream/mp4-writer.js';
 import { Limiter, Mixer, loudness } from '../src/described/mix.js';
+import { audioSpecificConfig } from '../src/described/codecs.js';
 import { fetchBytes, prefetchOrdered } from '../src/stream/fetch.js';
 import { TsDemuxer } from '../src/stream/ts-demux.js';
 
@@ -369,4 +370,10 @@ test('prefetch: ordered, bounded, and quiet when left early', async () => {
   for await (const r of prefetchOrdered(Array.from({ length: 40 }, (_, i) => i), load, { concurrency: 4 })) { if (r.x === 2) break; }
   assert.ok(started < 14);
   await assert.rejects(fetchBytes('http://127.0.0.1:1/x', { retries: 1, backoffMs: 1 }), { name: 'DownloadError' });
+});
+
+test('AudioSpecificConfig: bare, or inside an ES descriptor', () => {
+  assert.deepEqual([...audioSpecificConfig(Uint8Array.of(0x11, 0x90))], [0x11, 0x90]);
+  const es = Uint8Array.of(0x03, 0x80, 0x80, 0x80, 0x22, 0, 0, 0, 0x04, 0x80, 0x80, 0x80, 0x14, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x80, 0x80, 0x80, 0x02, 0x11, 0x90, 0x06, 1, 2);
+  assert.deepEqual([...audioSpecificConfig(es)], [0x11, 0x90]);
 });

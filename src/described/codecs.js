@@ -200,6 +200,26 @@ export class WebDecoder {
   close() { const d = this.dec; this.dec = null; if (d && d.state !== 'closed') d.close(); }
 }
 
+/** The AudioSpecificConfig in a decoder description: the bytes themselves, or inside an ES descriptor (Safari). */
+export function audioSpecificConfig(d) {
+  if (d[0] !== 0x03) return d;
+  let i = 0;
+  const tag = () => {
+    const t = d[i++];
+    let n = 0;
+    for (let k = 0; k < 4; k++) { const b = d[i++]; n = (n << 7) | (b & 127); if (!(b & 128)) break; }
+    return [t, n];
+  };
+  while (i < d.length) {
+    const [t, n] = tag();
+    if (t === 0x03) { const f = d[i + 2]; i += 3 + (f & 0x80 ? 2 : 0) + (f & 0x40 ? 1 + d[i + 3] : 0) + (f & 0x20 ? 2 : 0); }
+    else if (t === 0x04) i += 13;
+    else if (t === 0x05) return d.slice(i, i + n);
+    else i += n;
+  }
+  return null;
+}
+
 /** AAC frames through WebCodecs. `delay` is the measured priming, in samples. */
 export class WebAacEncoder {
   constructor({ sampleRate, channels, bitrate, delay = 0 }) {
@@ -210,7 +230,7 @@ export class WebAacEncoder {
     this.enc = new AudioEncoder({
       output: (chunk, meta) => {
         const d = meta?.decoderConfig?.description;
-        if (d && !this.config) this.config = new Uint8Array(d instanceof ArrayBuffer ? d : d.buffer, d.byteOffset || 0, d.byteLength).slice();
+        if (d && !this.config) this.config = audioSpecificConfig(new Uint8Array(d instanceof ArrayBuffer ? d : d.buffer, d.byteOffset || 0, d.byteLength).slice());
         const b = new Uint8Array(chunk.byteLength);
         chunk.copyTo(b);
         this.frames.push(b);

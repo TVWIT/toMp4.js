@@ -28,6 +28,12 @@ window.aac = async () => {
       try { out.push(`${bitrate}${aac ? '+aac' : ''}: ${(await AudioEncoder.isConfigSupported(cfg)).supported}`); } catch (e) { out.push(`${bitrate}: ${e}`); }
     }
   }
+  try {
+    const e = new AudioEncoder({ output: (c, m) => { const d = m?.decoderConfig?.description; if (d) out.push(`description ${[...new Uint8Array(d.buffer || d)].map((x) => x.toString(16)).join(' ')}`); }, error() {} });
+    e.configure({ codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 128000 });
+    const ad = new AudioData({ format: 'f32-planar', sampleRate: 48000, numberOfFrames: 8192, numberOfChannels: 2, timestamp: 0, data: new Float32Array(16384) });
+    e.encode(ad); ad.close(); await e.flush(); e.close();
+  } catch (e) { out.push(String(e)); }
   try { (await webCodecs.encoder({ sampleRate: 48000, channels: 2, want: 'aac' })).close(); out.push('works'); } catch (e) { out.push(String(e.cause || e)); }
   return out;
 };
