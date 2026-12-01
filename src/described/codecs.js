@@ -276,6 +276,67 @@ export class WebAacEncoder {
   close() { if (this.enc.state !== 'closed') this.enc.close(); }
 }
 
+/**
+ * An AAC encoder the host supplies (`audioEncoder` option): `create({channels, sampleRate, bitrate})`
+ * gives `{asc, push(interleaved Float32Array) -> raw AAC frames, flush() -> the rest, close?()}`.
+ * Its priming is FFmpeg's unless it says otherwise (`delay`): the first frame is priming, and N samples
+ * in give ceil((N + 1024) / 1024) frames. That delay goes into the track's edit list, as a measured
+ * WebCodecs delay does.
+ */
+export class HostAacEncoder {
+  static async open(factory, { sampleRate, channels, bitrate }) {
+    if (!AAC_RATES.includes(sampleRate)) throw new UnsupportedMediaError(`Audio at ${sampleRate} Hz cannot be encoded as AAC.`);
+    const e = await factory.create({ channels, sampleRate, bitrate });
+    if (!e || typeof e.push !== 'function' || typeof e.flush !== 'function') throw new TypeError('audioEncoder.create() must give an object with push() and flush().');
+    try { return new HostAacEncoder(e, { sampleRate, channels, bitrate }); } catch (x) { try { e.close?.(); } catch { /* closed */ } throw x; }
+  }
+
+  constructor(e, { sampleRate, channels, bitrate }) {
+    const delay = e.delay ?? 1024;
+    if (!Number.isInteger(delay) || delay < 0) throw new TypeError('audioEncoder: delay must be a whole number of samples.');
+    Object.assign(this, { kind: 'aac', sampleRate, channels, bitrate, delay, samplesPerFrame: 1024, config: null });
+    this.e = e;
+    this.frames = [];
+    this._asc();
+  }
+
+  /** The AudioSpecificConfig, once the encoder has one (bare, or inside an ES descriptor). */
+  _asc() {
+    if (this.config || !this.e?.asc) return;
+    const asc = audioSpecificConfig(new Uint8Array(this.e.asc));
+    if (!asc || asc.length < 2 || asc[0] >> 3 === 0) throw new UnsupportedMediaError('audioEncoder: asc is not an AAC AudioSpecificConfig.');
+    this.config = asc.slice();
+  }
+
+  _take(frames) {
+    for (const f of frames || []) this.frames.push(this._raw(new Uint8Array(f)));
+    this._asc();
+  }
+
+  /** Raw frames are asked for; ADTS ones lose their header. */
+  _raw(b) { return WebAacEncoder.prototype._raw.call(this, b); }
+
+  async push(block) {
+    const n = block[0].length;
+    if (!n) return;
+    const data = new Float32Array(n * this.channels);
+    for (let c = 0; c < this.channels; c++) { const x = block[c]; for (let i = 0; i < n; i++) data[i * this.channels + c] = x[i]; }
+    this._take(await this.e.push(data));
+  }
+
+  take() { const f = this.frames; this.frames = []; return f; }
+
+  async finish() {
+    this._take(await this.e.flush());
+    this.config ||= aacConfig({ sampleRate: this.sampleRate, channels: this.channels });
+    this.close();
+  }
+
+  close() { if (this.e) { const e = this.e; this.e = null; try { e.close?.(); } catch { /* closed */ } } }
+}
+
+const AAC_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
 const aacEncoderConfig = (sampleRate, channels, bitrate) => ({ codec: 'mp4a.40.2', sampleRate, numberOfChannels: channels, bitrate, aac: { format: 'aac' } });
 
 /** MP3 frames from the library's encoder (any browser). */

@@ -44,7 +44,7 @@
     "release:major": "npm version major --no-git-tag-version && npm run release",
     "prepublishOnly": "npm run build",
     "test:stream": "node tests/stream.test.js",
-    "test:described": "node tests/described.test.js && node tests/described-robust.test.js",
+    "test:described": "node tests/described.test.js && node tests/described-robust.test.js && node tests/audio-encoder.test.js",
     "test:described-browser": "node tests/described/browser.mjs",
     "test:remote-hls": "node tests/remote-hls.test.js",
     "test:clip-sync": "node tests/clip-sync.test.js"

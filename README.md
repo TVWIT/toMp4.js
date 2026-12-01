@@ -173,6 +173,25 @@ button.onclick = async () => {
 
 - `pause: true` cues hold the picture while they play (`extended`); `pause: false` cues play over the ducked programme. `described` and `dual` keep the programme's timing, so they list the pausing cues in `result.omitted`.
 - The described track is AAC where the browser can encode it, else MP3. `describedDownloadSupport()` says which, in plain words.
+- Or bring your own AAC encoder (a WASM build, say). It is used before the browser's and the MP3 fallback:
+
+  ```js
+  const audioEncoder = {
+    create({ channels, sampleRate, bitrate }) {
+      const enc = myAac.open({ channels, sampleRate, bitrate })
+      return {
+        asc: enc.audioSpecificConfig,          // Uint8Array
+        push: (interleaved) => enc.encode(interleaved), // Float32Array in, raw AAC frames (Uint8Array[], 1024 samples each) out
+        flush: () => enc.flush(),              // the frames still inside
+        close: () => enc.free(),
+        // delay: 1024                         // priming, in samples. 1024 (FFmpeg's) when left out
+      }
+    },
+  }
+  await createDescribedDownload({ ...options, audioEncoder })
+  ```
+
+  Priming is taken as FFmpeg's: the first frame is priming, and N samples in give ceil((N + 1024) / 1024) frames. An encoder with other priming says so in `delay`; the edit list then keeps the sound in sync.
 - The file runs to the end of the picture or of the programme's sound, whichever is later, and the last picture stays up. Sound after the picture ends is in every track: the described one, and in `dual` the original too, whole.
 - Saves through the save dialog where there is one (Chrome, Edge), else through browser storage (Safari, Firefox, and frames of another origin than the page's, where the dialog is not allowed). A failed or cancelled download is discarded.
 - `target.dispose()` deletes the copy in browser storage (`target.kind === 'opfs'`; there is none to delete otherwise). Not called, the copy goes when a later download starts after its tab has closed.

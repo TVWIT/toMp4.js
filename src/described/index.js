@@ -17,7 +17,7 @@ import { mp3FrameHeader, UnsupportedMediaError } from '../stream/ts-demux.js';
 import { saveKind } from '../stream/save.js';
 import { planCues, PLAN_DEFAULTS } from './plan.js';
 import { Mixer, MIX_DEFAULTS, loudness, toChannels } from './mix.js';
-import { webCodecs, yieldToPage } from './codecs.js';
+import { webCodecs, yieldToPage, HostAacEncoder } from './codecs.js';
 
 export { planCues, PLAN_DEFAULTS, MIX_DEFAULTS, webCodecs };
 
@@ -64,14 +64,15 @@ export function mp3Seconds(d) {
  * What this browser can do, in plain words.
  * @returns {Promise<{ok: boolean, audio: 'aac'|'mp3'|null, save: 'file'|'opfs'|'memory', problems: string[], notes: string[]}>}
  */
-export async function describedDownloadSupport({ sampleRate = 48000, channels = 2, codecs = webCodecs } = {}) {
+export async function describedDownloadSupport({ sampleRate = 48000, channels = 2, codecs = webCodecs, audioEncoder } = {}) {
   const problems = [], notes = [];
   if (!(await codecs.canDecode({ codec: 'aac', config: aacConfig({ sampleRate, channels }), sampleRate, channels }))) {
     problems.push('This browser cannot decode the event’s audio for mixing. Use a current Chrome, Edge, Safari or Firefox.');
   }
   let audio = null;
   if (!problems.length) {
-    try {
+    if (audioEncoder) audio = 'aac'; // the host's own
+    else try {
       const enc = await codecs.encoder({ sampleRate, channels });
       audio = enc.kind;
       enc.close();
@@ -305,6 +306,8 @@ async function probeAudio(source, codecs, signal, runs) {
  * @param {object} [o.mix] overrides of MIX_DEFAULTS @param {object} [o.plan] overrides of PLAN_DEFAULTS
  * @param {string} [o.language] ISO 639-2 language of the audio
  * @param {'aac'|'mp3'} [o.audioCodec] insist on one
+ * @param {{create: (o: {channels: number, sampleRate: number, bitrate: number}) => any}} [o.audioEncoder] the host's own
+ *   AAC encoder, used before WebCodecs and MP3 (see HostAacEncoder)
  * @returns {Promise<{bytes: number, seconds: number, audioCodec: string, described: number, held: number, heldSeconds: number,
  *   omitted: Array<{cue, reason}>, moved: Array<{cue, by}>, warnings: string[]}>}
  *   On failure or cancel the target is aborted (nothing is left on disk) and the promise rejects.
@@ -373,7 +376,8 @@ export async function createDescribedDownload(o) {
         sampleEntries: a.stsd ? [] : [audioSampleEntry(a)],
       });
     }
-    const enc = await codecs.encoder({ sampleRate: rate, channels: probe.channels, bitrate: o.bitrate || 160000, want: o.audioCodec });
+    const encoding = { sampleRate: rate, channels: probe.channels, bitrate: o.bitrate || 160000, want: o.audioCodec };
+    const enc = o.audioEncoder && o.audioCodec !== 'mp3' ? await HostAacEncoder.open(o.audioEncoder, encoding) : await codecs.encoder(encoding);
     live.push(enc);
     const mTrack = writer.addTrack({
       type: 'audio', timescale: rate, name: mode.original ? 'Audio description' : 'Described audio', language: o.language,

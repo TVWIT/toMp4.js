@@ -96,6 +96,7 @@ Clip times are presentation times:
 - The timeline is media timestamps (zero = the first one), never summed `#EXTINF`. Programme audio is laid out as one gapless run of frames, corrected whenever a frame's timestamp is 3/4 of a frame off, so errors can't accumulate. A step counts once three timestamps agree on it over 2 s (`FrameClock`); stray ones keep their place in the sequence. Video likewise (`videoTimes` in `hls-source.js`): a frame whose decode time jumps is damaged only when the next frames carry on from the frame before it, not from it (slides below 1 fps and real gaps keep their times); the TS demuxer unwraps against a far timestamp only once three agree; an MP4 composition offset far from both neighbours is replaced.
 - A held picture is a longer gap between two frames: presentation and decode times after the hold point move by the hold, samples before it don't. Nothing is re-encoded.
 - Codec delays are measured, not assumed (`codecs.js`): a known AAC stream for the decoder, a pulse for the encoder. The result is the described track's edit list.
+- A host can supply its own AAC encoder (`audioEncoder`, `HostAacEncoder` in `codecs.js`); it comes before WebCodecs and MP3. Its priming is taken as FFmpeg's (1024 samples) unless it gives `delay`. Never add a real encoder to this repo: tests use stand-ins.
 - Any error or abort calls `target.abort()`. All voice clips are fetched before the first byte is written.
 - The file ends with the picture or the programme's sound, whichever is later; the described track carries the sound to its end.
 
