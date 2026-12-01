@@ -113,6 +113,12 @@ async function one({ label, source, mode, dur, list = cues, prefer = storage, to
     // a beep at 0:00 has no silence before it, so its start measures up to a frame early in some decoders
     assert.ok(worst <= tol || (Math.abs(ms[0]) <= 21 && ms.slice(1).every((y) => Math.abs(y) <= tol)), `beep - flash: ${ms.slice(0, 400).map((y) => y.toFixed(1)).join(' ')}`);
     msg = `sync ${Math.min(...ms).toFixed(1)}..${Math.max(...ms).toFixed(1)} ms (first ${ms[0].toFixed(1)}, middle ${ms[ms.length >> 1].toFixed(1)}, last ${ms.at(-1).toFixed(1)}), `;
+    if (long) { // beeps on a join (every 60 s) lose their start to the overlap; the rest must be tight
+      const inside = ms.filter((_, i) => i % 60 !== 0);
+      const top = Math.max(...inside.map(Math.abs));
+      assert.ok(top <= 18, `away from joins: ${top}`);
+      msg += `away from joins ${Math.min(...inside).toFixed(1)}..${Math.max(...inside).toFixed(1)} ms, `;
+    }
     if (mode === 'extended') {
       const shift = (t) => res.r.holds.reduce((s, h) => (h.at <= t + 1e-6 ? s + h.seconds : s), t);
       const before = (t) => res.r.holds.reduce((s, h) => (h.at < t - 1e-6 ? s + h.seconds : s), t);
