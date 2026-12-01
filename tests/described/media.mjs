@@ -90,14 +90,14 @@ export async function serve(root, fault = () => null, extra = {}) {
 
 const f32 = (b) => new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.length));
 
-/** Decoded mono PCM of one audio stream at 48 kHz, placed on the file's timeline (edit lists applied). */
-export function pcm(file, stream = 0) {
-  return f32(ff(['-i', file, '-map', `0:a:${stream}`, '-af', 'aresample=48000:async=1:first_pts=0:min_hard_comp=0.001', '-ac', '1', '-f', 'f32le', '-']));
+/** Decoded mono PCM of one audio stream, placed on the file's timeline (edit lists applied). */
+export function pcm(file, stream = 0, rate = 48000) {
+  return f32(ff(['-i', file, '-map', `0:a:${stream}`, '-af', `aresample=${rate}:async=1:first_pts=0:min_hard_comp=0.001`, '-ac', '1', '-f', 'f32le', '-']));
 }
 
 /** Times at which a tone of `hz` starts (Goertzel over 5 ms windows, refined to 1 ms). */
 export function toneStarts(x, hz, { threshold = 0.05, gap = 0.2, rate = 48000 } = {}) {
-  const w = 240, hop = 48, k = 2 * Math.cos(2 * Math.PI * hz / rate);
+  const w = rate / 200, hop = rate / 1000, k = 2 * Math.cos(2 * Math.PI * hz / rate);
   const out = [];
   let lastOn = -Infinity;
   for (let i = 0; i + w <= x.length; i += hop) {

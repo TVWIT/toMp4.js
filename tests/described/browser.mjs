@@ -78,7 +78,7 @@ const media = await M.serve(dir); // another origin, as a CDN is
 const site = await M.serve(root, () => null, { '/post': post });
 const c1 = `${media.url}/c1.mp3`, c2 = `${media.url}/c2.mp3`;
 const cues = [];
-for (let t = 2.3, i = 0; t < seconds - 2; t += long ? 37.7 : 9.1, i++) cues.push({ id: `c${i}`, start: Number(t.toFixed(2)), pause: i % 3 !== 2, audioUrl: i % 2 ? c1 : c2 });
+for (let t = 2.3, i = 0; t < seconds - 2; t += long ? 37.7 : 9.1, i++) cues.push({ id: `c${i}`, start: long ? Math.floor(t) + 0.5 : Number(t.toFixed(2)) /* a cut inside a beep would count twice */, pause: i % 3 !== 2, audioUrl: i % 2 ? c1 : c2 });
 
 // playwright's WebKit runs in private contexts, which have no OPFS: whatever the library picks there
 const storage = which === 'webkit' ? undefined : 'opfs';
@@ -98,13 +98,14 @@ async function one({ label, source, mode, dur, list = cues, prefer = storage, to
   assert.equal(M.decodeErrors(file), '');
   const stream = mode === 'dual' ? 1 : 0;
   const info = M.probe(file);
-  const x = M.pcm(file, stream);
-  const v = M.toneStarts(x, 3000);
+  const rate = long ? 8000 : 48000; // 4 h at 48 kHz does not fit a buffer
+  const x = M.pcm(file, stream, rate);
+  const v = M.toneStarts(x, 3000, { rate });
   const wantVoices = list.filter((c) => mode === 'extended' || !c.pause).length;
   assert.equal(v.length, wantVoices, 'voices');
   let msg = '';
   if (mode !== 'audio') {
-    const beeps = M.toneStarts(x, 1000, { threshold: 0.02 }), flashes = M.flashStarts(M.frames(file));
+    const beeps = M.toneStarts(x, 1000, { threshold: 0.02, rate }), flashes = M.flashStarts(M.frames(file));
     assert.equal(beeps.length, flashes.length);
     assert.ok(Math.abs(flashes.length - dur) <= slack, `${flashes.length} flashes`);
     const ms = beeps.map((t, i) => (t - flashes[i]) * 1000);
