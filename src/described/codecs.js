@@ -233,11 +233,19 @@ export class WebAacEncoder {
         if (d && !this.config) this.config = audioSpecificConfig(new Uint8Array(d instanceof ArrayBuffer ? d : d.buffer, d.byteOffset || 0, d.byteLength).slice());
         const b = new Uint8Array(chunk.byteLength);
         chunk.copyTo(b);
-        this.frames.push(b);
+        this.frames.push(this._raw(b));
       },
       error: (e) => { this._error = e; },
     });
     this.enc.configure(aacEncoderConfig(sampleRate, channels, bitrate));
+  }
+
+  /** The raw AAC frame (an encoder may send ADTS whatever it was asked for). */
+  _raw(b) {
+    const len = b.length > 7 ? ((b[3] & 3) << 11) | (b[4] << 3) | (b[5] >> 5) : 0;
+    if (b[0] !== 0xFF || (b[1] & 0xF6) !== 0xF0 || len !== b.length) return b;
+    this.config ||= aacConfig({ objectType: (b[2] >> 6) + 1, sampleRate: this.sampleRate, channels: this.channels });
+    return b.subarray(b[1] & 1 ? 7 : 9);
   }
 
   async push(block) {
