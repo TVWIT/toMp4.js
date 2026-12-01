@@ -79,6 +79,15 @@ class Mp4Track {
     const offs = this.stco || this.co64;
     let i = 0, dts = this.shift, tt = 0, ttLeft = stts.n ? v.getUint32(stts.at) : 0;
     let ct = 0, ctLeft = ctts?.n ? v.getUint32(ctts.at) : 0;
+    // a composition offset far from those on both sides of it is damaged: the one before it stands in
+    const far = 2 * this.timescale, raw = (k) => v.getInt32(ctts.at + k * 8 + 4);
+    let lastOffset = null;
+    const offset = (k) => {
+      const x = raw(k);
+      const around = [k > 0 ? lastOffset ?? raw(k - 1) : null, k + 1 < ctts.n ? raw(k + 1) : null].filter((y) => y !== null);
+      if (around.length && around.every((y) => Math.abs(x - y) > far)) { (this.badOffsets ||= new Set()).add(k); return (lastOffset = around[0]); }
+      return (lastOffset = x);
+    };
     let chunk = -1, inChunk = 0, sc = -1, at = 0, sync = 0, desc = 1;
     const perChunk = () => {
       while (sc + 1 < stsc.n && v.getUint32(stsc.at + (sc + 1) * 12) <= chunk + 1) sc++;
@@ -98,7 +107,7 @@ class Mp4Track {
       let cto = 0;
       if (ctts?.n) {
         while (ctLeft === 0 && ct + 1 < ctts.n) { ct++; ctLeft = v.getUint32(ctts.at + ct * 8); }
-        cto = v.getInt32(ctts.at + ct * 8 + 4);
+        cto = offset(ct);
         ctLeft--;
       }
       let key = !stss;
@@ -253,5 +262,7 @@ export class Mp4RangeSource {
     const { concurrency = 4, maxAhead, maxBytes } = this.o;
     const plan = planBatches(this.o.audioOnly ? null : this._v, this._a);
     yield* prefetchOrdered(plan, (b, sig) => this._load(b, sig), { concurrency, maxAhead, maxBytes, sizeOf: (r) => r.bytes, signal });
+    const bad = this._v?.badOffsets?.size;
+    if (bad) this.warnings.push(`${bad} damaged video composition offsets were replaced by their neighbours'.`);
   }
 }

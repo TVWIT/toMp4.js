@@ -97,8 +97,11 @@ test('clips start on the right frame with audio in sync', { skip: !ffmpegOk && '
     res.writeHead(200);
     res.end(readFileSync(f));
   });
+  // the client closes idle connections: a server that closes them too can do so as a request
+  // goes out on one (ECONNRESET), which a slow, busy machine makes likely
+  server.keepAliveTimeout = 0;
   await new Promise(r => server.listen(0, '127.0.0.1', r));
-  t.after(() => { server.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { server.closeAllConnections(); server.close(); rmSync(dir, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${server.address().port}`;
 
   const srcPath = buildMedia(dir);

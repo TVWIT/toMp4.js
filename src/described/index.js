@@ -114,8 +114,11 @@ class PcmAlign {
 
 const SILENT_AAC = { 1: Uint8Array.of(0x00, 0xC8, 0x00, 0x80, 0x23, 0x80), 2: Uint8Array.of(0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80) };
 
-/** Independent timestamps in a row that must agree before a step in the audio clock is believed. */
-const AGREE = 3;
+/**
+ * A step in the audio clock is believed when this many independent timestamps in a row agree on
+ * it, over at least CONFIRM seconds (a damaged stretch can be a few PES packets long).
+ */
+const AGREE = 3, CONFIRM = 2;
 /** Frames of another format in a row that make a format change, not damaged headers. */
 const FORMAT_RUN = 3;
 /** Frames held back at most while timestamps contradict each other. */
@@ -172,9 +175,15 @@ class FrameClock {
     for (const f of this._odd.splice(0)) yield* this._place(this._silence(f));
     const w = this._wait.splice(0);
     if (!w.length) return;
-    if (this.start === null) this.start = w[0].time;
+    if (this.start === null) this.start = this._typicalStart(w);
     const step = w[this._run].time - (this.start + (this.n + this._run) * this.frameSeconds);
     yield* this._settle(w, Math.abs(step) < 1 ? this._run : w.length);
+  }
+
+  /** Where most of the waiting frames say the run begins (no run was long enough to agree on it). */
+  _typicalStart(w) {
+    const at = w.map((f, i) => f.time - i * this.frameSeconds).sort((x, y) => x - y);
+    return at[at.length >> 1];
   }
 
   _silence(f) {
@@ -208,9 +217,9 @@ class FrameClock {
     if (!prev || Math.abs(f.time - prev.time - F) > 0.75 * F) { this._run = w.length; this._stamps = 0; }
     w.push(f);
     if (!f.derived) this._stamps++;
-    const agreed = this._stamps >= AGREE;
+    const agreed = this._stamps >= AGREE && (w.length - this._run) * F >= CONFIRM;
     if (this.start === null) {
-      if (agreed || w.length > MAX_WAIT) { this.start = w[this._run].time - this._run * F; yield* this._settle(w.splice(0), Infinity); }
+      if (agreed || w.length > MAX_WAIT) { this.start = agreed ? w[this._run].time - this._run * F : this._typicalStart(w); yield* this._settle(w.splice(0), Infinity); }
       return;
     }
     const late = f.time - (this.start + (this.n + w.length - 1) * F);

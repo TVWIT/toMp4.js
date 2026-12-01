@@ -51,6 +51,50 @@ function inPlace(audio) {
   return audio.filter((_, i) => Math.abs(at[i] - middle) < CLOCK);
 }
 
+/** Followers looked at before a video timestamp that does not follow the last one is believed. */
+const CONFIRM = 3;
+
+/**
+ * Video timestamps that fit their neighbours. A frame whose decode time does not follow the frame
+ * before it counts only when at least two of the next three follow it; otherwise its timestamp was
+ * damaged and it takes its place in the sequence. A presentation time far from its decode time is
+ * damaged too. `push` holds frames back while their followers are still to come.
+ */
+export function videoTimes() {
+  let prev = null, delta = 3003, cto = 0, held = [];
+  const self = {
+    repaired: 0,
+    reset() { prev = null; },
+    /** @returns the frames that are settled; `final`: no more follow (the stream ends or a discontinuity follows). */
+    push(frames, final) {
+      const list = [...held, ...frames];
+      held = [];
+      const out = [];
+      for (let j = 0; j < list.length; j++) {
+        const v = list[j];
+        const next = list.slice(j + 1, j + 1 + CONFIRM);
+        const fits = (x, m, from) => Math.abs(x.dts - (from + (m + 1) * delta)) < CLOCK / 2;
+        const d = prev === null ? 0 : v.dts - prev;
+        const odd = prev === null ? next.length >= 2 && next.filter((x, m) => fits(x, m, v.dts)).length < 2 && next.slice(1).every((x, m) => fits(x, m, next[0].dts))
+          : d < -JUMP_BACK || d > CLOCK;
+        if (odd && next.length < CONFIRM && !final) { held = list.slice(j); break; }
+        if (odd && (prev === null || next.filter((x, m) => fits(x, m, v.dts)).length < Math.min(2, next.length) || !next.length)) {
+          const keep = Math.abs(v.pts - v.dts) < 2 * CLOCK ? v.pts - v.dts : cto;
+          v.dts = prev === null ? next[0].dts - delta : prev + delta;
+          v.pts = v.dts + keep;
+          self.repaired++;
+        }
+        if (Math.abs(v.pts - v.dts) >= 2 * CLOCK) { v.pts = v.dts + cto; self.repaired++; } else cto = v.pts - v.dts;
+        if (prev !== null && v.dts - prev > 0 && v.dts - prev < CLOCK) delta = v.dts - prev;
+        prev = v.dts;
+        out.push(v);
+      }
+      return out;
+    },
+  };
+  return self;
+}
+
 export class HlsTsSource {
   /**
    * @param {string} url master or media playlist
@@ -105,6 +149,7 @@ export class HlsTsSource {
     this._first = (await this._segment(this.segments[0], signal));
     const { video, audio, demux } = this._probe(this._first);
     if (!demux.hasPmt) throw new UnsupportedMediaError('The segments are not MPEG-TS.');
+    video.splice(0, video.length, ...videoTimes().push(video, true));
     if (!video.length && !audio.length) throw new UnsupportedMediaError('The first segment has no H.264 video and no AAC or MP3 audio.');
     this.video = video.length ? { timescale: CLOCK } : null;
     this.frameSeconds = frameSeconds(video.map((s) => s.dts / CLOCK));
@@ -165,6 +210,7 @@ export class HlsTsSource {
     let base = this._base, rebase = false;
     let lastDts = null, delta = 3003, videoEnd = 0, audioEnd = 0, lastAudio = null;
     let pendingVideo = [], pendingAudio = []; // after a discontinuity, until its first picture is known
+    const times = videoTimes();
     const emit = (video, audio) => {
       const outV = [], outA = [];
       for (const s of video) {
@@ -214,13 +260,16 @@ export class HlsTsSource {
       };
       if (s.discontinuity && s !== this.segments[0]) { // (there is nothing before the first one to join)
         demux.flush();
-        move(demux.take());
+        const last = demux.take();
+        move({ video: times.push(last.video, true), audio: last.audio });
+        times.reset();
         if (rebase) { settle(true); move({ video: [], audio: [] }); }
         demux.reset();
         rebase = true;
       }
       demux.push(bytes);
       const batch = demux.take();
+      batch.video = times.push(batch.video, false);
       if (!rebase && lastDts !== null && batch.video.length) {
         // an untagged jump at the start of a segment
         const k = batch.video.findIndex((v, j) => {
@@ -245,11 +294,12 @@ export class HlsTsSource {
     }
     demux.flush();
     const tail = demux.take();
-    pendingVideo.push(...tail.video);
+    pendingVideo.push(...times.push(tail.video, true));
     pendingAudio.push(...tail.audio);
     if (rebase) settle(true);
     const r = emit(pendingVideo, pendingAudio);
     if (r.video.length || r.audio.length) yield { ...r, bytes: 0 };
+    if (times.repaired) this.warnings.push(`${times.repaired} video frames had a damaged timestamp and were kept in sequence.`);
     const end = Math.max(videoEnd, 0) / CLOCK;
     if (this.video && Math.abs(end - this.duration) > Math.max(2, this.duration * 0.002)) {
       this.warnings.push(`The video is ${end.toFixed(1)} s but the playlist lists ${this.duration.toFixed(1)} s.`);

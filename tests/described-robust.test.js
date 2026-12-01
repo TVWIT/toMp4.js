@@ -14,7 +14,7 @@ import * as M from './described/media.mjs';
 import { createDescribedDownload, mp3Seconds } from '../src/described/index.js';
 import { Limiter } from '../src/described/mix.js';
 import { fetchBytes } from '../src/stream/fetch.js';
-import { HlsTsSource } from '../src/stream/hls-source.js';
+import { HlsTsSource, videoTimes } from '../src/stream/hls-source.js';
 import { Mp4RangeSource } from '../src/stream/mp4-source.js';
 import { openSaveTarget, saveKind } from '../src/stream/save.js';
 import { TsDemuxer } from '../src/stream/ts-demux.js';
@@ -35,10 +35,29 @@ before(async () => {
 after(async () => { await srv?.close(); rmSync(dir, { recursive: true, force: true }); });
 
 let outs = 0;
+/**
+ * ffmpeg as the codec, refusing more than `MAX_SECONDS` of sound: the test encoder keeps all of it in
+ * memory, so a file made hours too long by a damaged timestamp must fail here, not fill the machine.
+ */
+const MAX_SECONDS = 300;
+const capped = {
+  ...M.ffmpegCodecs,
+  async encoder(o) {
+    const enc = await M.ffmpegCodecs.encoder(o);
+    let n = 0;
+    const push = enc.push.bind(enc);
+    enc.push = async (b) => {
+      n += b[0].length;
+      if (n > MAX_SECONDS * o.sampleRate) throw new Error(`over ${MAX_SECONDS} s of sound`);
+      return push(b);
+    };
+    return enc;
+  },
+};
 async function make(o) {
   const file = p(`out${outs++}.mp4`);
   const target = new M.FileTarget(file);
-  const r = await createDescribedDownload({ cues: [], target, codecs: M.ffmpegCodecs, backoffMs: 5, ...o });
+  const r = await createDescribedDownload({ cues: [], target, codecs: capped, backoffMs: 5, ...o });
   return { file, r, target };
 }
 const beeps = (file, stream = 0) => M.toneStarts(M.pcm(file, stream), 1000, { threshold: 0.02 });
@@ -161,6 +180,10 @@ test('a stray audio timestamp keeps its place: nothing is silenced or lost', asy
     assert.ok(Math.abs(r.seconds - 60) < 0.05);
     assert.match(r.warnings.join(), /8 audio frames had a damaged timestamp/);
   }
+  // three damaged PES in a row agree with each other, for about a second
+  const three = await clock({ time: (i) => i * F + (i >= 800 && i < 848 ? 120 : 0), also: (i) => ({ derived: i % 16 !== 0 }) });
+  assert.deepEqual([three.real, three.silent], [ALL, 0]);
+  assert.ok(Math.abs(three.r.seconds - 60) < 0.05, `${three.r.seconds}`);
 });
 
 test('real gaps and overlaps are still silence and drops', async () => {
@@ -232,6 +255,83 @@ test('TS: one damaged timestamp or header in the stream, every beep is still the
     const fl = M.flashStarts(M.frames(file));
     assert.ok(Math.abs(fl[5] - want[5]) < 0.03, `${d}: picture at ${fl[5]}`);
   }
+});
+
+/** A copy of the test HLS whose `nth` video PES in segment `seg` (counting from packet `skip`) has `fix(pts, dts)` as its times. */
+function patchVideo(name, seg, nth, fix, skip = 0) {
+  mkdirSync(p(name));
+  for (const f of readdirSync(p('hls'))) copyFileSync(p(`hls/${f}`), p(`${name}/${f}`));
+  const b = readFileSync(p(`hls/${seg}`));
+  const rd = (h) => (b[h] >> 1 & 7) * 2 ** 30 + ((b[h + 1] << 7) | (b[h + 2] >> 1)) * 32768 + ((b[h + 3] << 7) | (b[h + 4] >> 1));
+  const wr = (h, x) => {
+    x = ((x % 2 ** 33) + 2 ** 33) % 2 ** 33;
+    const mid = Math.floor(x / 32768) & 0x7FFF, low = x % 32768;
+    b[h] = (b[h] & 0xF0) | (Math.floor(x / 2 ** 30) & 7) << 1 | 1;
+    b[h + 1] = mid >> 7; b[h + 2] = ((mid & 127) << 1) | 1; b[h + 3] = low >> 7; b[h + 4] = ((low & 127) << 1) | 1;
+  };
+  const starts = [];
+  for (let o = 188 * skip; o < b.length; o += 188) if ((((b[o + 1] & 31) << 8) | b[o + 2]) === 0x100 && b[o + 1] & 0x40) starts.push(o);
+  const o = starts.at(nth);
+  let h = o + 4;
+  if (b[o + 3] & 0x20) h += 1 + b[h];
+  const both = (b[h + 7] & 0xC0) === 0xC0;
+  const [pts, dts] = fix(rd(h + 9), both ? rd(h + 14) : rd(h + 9));
+  wr(h + 9, pts);
+  if (both) wr(h + 14, dts);
+  writeFileSync(p(`${name}/${seg}`), b);
+}
+
+test('one damaged video timestamp does not set the length of the file', ffmpeg, async () => {
+  const S = 90000;
+  patchVideo('v120', 'p0_0002.ts', 10, (pts, dts) => [pts + 120 * S, dts + 120 * S]);
+  patchVideo('vbit', 'p0_0002.ts', 10, (pts, dts) => [pts + 2 ** 32, dts + 2 ** 32]); // one bit
+  patchVideo('vpts', 'p0_0002.ts', 10, (pts, dts) => [pts + 600 * S, dts]);
+  patchVideo('vlast', 'p0_0005.ts', -1, (pts, dts) => [pts + 3600 * S, dts + 3600 * S]); // the very last picture
+  patchVideo('vfirst', 'p0_0000.ts', 0, (pts, dts) => [pts - 5 * S, dts - 5 * S]); // and the first
+  for (const d of ['v120', 'vbit', 'vpts', 'vlast', 'vfirst']) {
+    const { file, r } = await make({ source: `${srv.url}/${d}/media.m3u8`, mode: 'dual' });
+    assert.ok(Math.abs(r.seconds - 24) < 0.1, `${d}: ${r.seconds} s`);
+    assert.match(r.warnings.join(), /1 video frames had a damaged timestamp/, d);
+    assert.equal(M.decodeErrors(file), '', d);
+    const fr = M.frames(file);
+    assert.equal(fr.length, 720, d);
+    assert.ok(fr[0].t < 0.05, `${d}: first picture at ${fr[0].t}`);
+    const b = beeps(file, 1), fl = M.flashStarts(fr);
+    assert.equal(b.length, 24, d);
+    assert.equal(fl.length, 24, d);
+    fl.forEach((t, i) => assert.ok(Math.abs(b[i] - t) < 0.01, `${d}: flash ${i} at ${t}, beep at ${b[i]}`));
+  }
+});
+
+test('video times: a jump counts when the next frames follow it', () => {
+  const D = 3000;
+  const run = (dts, cut = dts.length) => {
+    const t = videoTimes();
+    const list = dts.map((d) => ({ dts: d, pts: d + D }));
+    return [...t.push(list.slice(0, cut), false), ...t.push(list.slice(cut), true)].map((x) => [x.dts, x.pts - x.dts]);
+  };
+  const seq = (n, from = 0) => Array.from({ length: n }, (_, i) => from + i * D);
+  const odd = [...seq(5), 9e6, ...seq(5, 6 * D)];
+  assert.deepEqual(run(odd).map((x) => x[0]), seq(11));
+  assert.deepEqual(run(odd, 6).map((x) => x[0]), seq(11)); // the odd one last in its batch: decided with the next
+  const jump = [...seq(5), ...seq(6, 9e6)];
+  assert.deepEqual(run(jump, 6).map((x) => x[0]), jump); // a real jump stays (and is rebased later)
+  assert.deepEqual(run([...seq(5), 9e6]).map((x) => x[0]), seq(6)); // nothing after it to agree
+  assert.ok(run([...seq(3), ...seq(3, 3 * D)]).every((x) => x[1] === D));
+});
+
+test('MP4: one damaged composition offset does not set the length of the file', ffmpeg, async () => {
+  const bad = Buffer.from(readFileSync(p('a.mp4')));
+  const at = bad.indexOf('ctts', 0, 'latin1');
+  assert.ok(bad.readUInt32BE(at + 8) > 100);
+  bad.writeInt32BE(0x30000000, at + 12 + 100 * 8 + 4);
+  writeFileSync(p('cto.mp4'), bad);
+  const { file, r } = await make({ source: `${srv.url}/cto.mp4`, mode: 'dual' });
+  assert.ok(Math.abs(r.seconds - 24) < 0.1, `${r.seconds} s`);
+  assert.match(r.warnings.join(), /1 damaged video composition offsets/);
+  // (the frame's real offset is lost: ffmpeg may say its decode order is off, and decodes it)
+  assert.doesNotMatch(M.decodeErrors(file), /^exit|rror while decoding|corrupt/i);
+  assert.equal(M.frames(file).length, 720);
 });
 
 // ------------------------------------------------------------------ pictures and mixing
@@ -317,8 +417,8 @@ test('H.264 is picked over HEVC; HEVC only when there is nothing else', ffmpeg, 
   const avc = V(3000000, 'avc1.64001f,mp4a.40.2', 'hls/media.m3u8'), hevc = V(9000000, 'mp4a.40.2, hvc1.1.6.L120', 'none.m3u8');
   writeFileSync(p('two.m3u8'), `#EXTM3U\n${hevc}${avc}`);
   writeFileSync(p('one.m3u8'), `#EXTM3U\n${hevc}`);
-  assert.equal((await new HlsTsSource(`${srv.url}/two.m3u8`, { retries: 0, backoffMs: 1 }).open()).bandwidth, 3000000);
-  await assert.rejects(new HlsTsSource(`${srv.url}/one.m3u8`, { retries: 0, backoffMs: 1 }).open(), /none\.m3u8/);
+  assert.equal((await new HlsTsSource(`${srv.url}/two.m3u8`, { retries: 3, backoffMs: 5 }).open()).bandwidth, 3000000);
+  await assert.rejects(new HlsTsSource(`${srv.url}/one.m3u8`, { retries: 3, backoffMs: 5 }).open(), /HTTP 404 .*none\.m3u8/);
 });
 
 // ------------------------------------------------------------------ damaged structure

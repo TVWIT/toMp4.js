@@ -73,6 +73,7 @@ export class TsDemuxer {
     this._carry = null; // an incomplete audio frame {data, pts}
     this._nextAudioPts = null;
     this._ref = null;   // last timestamp, for unwrapping
+    this._far = null;   // timestamps far from it, until enough of them agree
     this._lastVideo = null;
     this.sps = null;
     this.pps = [];
@@ -182,13 +183,23 @@ export class TsDemuxer {
     return v;
   }
 
+  /** Unwrap against the last timestamp, but not against one damaged timestamp: a far one counts when three agree. */
+  _reference(v) {
+    const FAR = 60 * 90000;
+    if (this._ref === null || Math.abs(v - this._ref) < FAR) { this._ref = v; this._far = null; return; }
+    if (this._far && Math.abs(v - this._far.v) < FAR) {
+      this._far.v = v;
+      if (++this._far.n >= 3) { this._ref = v; this._far = null; }
+    } else this._far = { v, n: 1 };
+  }
+
   _finishPes(kind, pes) {
     const b = concat(pes.parts);
     if (b.length < 9 || b[0] !== 0 || b[1] !== 0 || b[2] !== 1) return;
     let pts = null, dts = null;
     if (b[7] & 0x80) pts = this._ts(b, 9);
     if ((b[7] & 0xC0) === 0xC0) dts = this._ts(b, 14);
-    if (pts !== null) this._ref = dts ?? pts;
+    if (pts !== null) this._reference(dts ?? pts);
     const payload = b.subarray(9 + b[8], pes.need ? Math.min(b.length, pes.need) : b.length);
     if (kind === 'video') this._videoPes(payload, pts, dts ?? pts);
     else this._audioPes(payload, pts);

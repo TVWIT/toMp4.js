@@ -82,6 +82,7 @@ export async function serve(root, fault = () => null, extra = {}) {
     if (f === 'short') { res.write(readFileSync(file).subarray(from, from + Math.floor((to - from) / 2))); return setTimeout(() => req.socket.destroy(), 20); }
     createReadStream(file, { start: from, end: to }).pipe(res);
   });
+  server.keepAliveTimeout = 0; // the client closes idle connections (no race with a request going out on one)
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   return { url: `http://127.0.0.1:${server.address().port}`, stats, counts, close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
 }
