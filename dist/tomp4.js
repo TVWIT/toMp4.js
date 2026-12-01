@@ -1,5 +1,5 @@
 /**
- * toMp4.js v1.9.0
+ * toMp4.js v1.10.0
  * Convert MPEG-TS and fMP4 to standard MP4
  * https://github.com/TVWIT/toMp4.js
  * MIT License
@@ -1130,14 +1130,17 @@
       }
       newParts.push(createBox('stsz', stszData));
   
-      // stco
-      const stcoData = new Uint8Array(8 + chunkOffsets.length * 4);
+      // stco, or co64 once an offset passes 4 GiB (the streaming writer's files)
+      const wide = chunkOffsets.some((c) => (c.offset || 0) > 0xFFFFFFFF);
+      const stcoData = new Uint8Array(8 + chunkOffsets.length * (wide ? 8 : 4));
       const stcoView = new DataView(stcoData.buffer);
       stcoView.setUint32(4, chunkOffsets.length);
       for (let i = 0; i < chunkOffsets.length; i++) {
-          stcoView.setUint32(8 + i * 4, chunkOffsets[i].offset || 0);
+          const at = chunkOffsets[i].offset || 0;
+          if (wide) stcoView.setBigUint64(8 + i * 8, BigInt(at));
+          else stcoView.setUint32(8 + i * 4, at);
       }
-      newParts.push(createBox('stco', stcoData));
+      newParts.push(createBox(wide ? 'co64' : 'stco', stcoData));
   
       // ctts
       const hasCtts = samples.some((sample) => sample.compositionTimeOffset);
@@ -1597,7 +1600,7 @@
   toMp4.isMpegTs = isMpegTs;
   toMp4.isFmp4 = isFmp4;
   toMp4.isStandardMp4 = isStandardMp4;
-  toMp4.version = '1.9.0';
+  toMp4.version = '1.10.0';
 
   return toMp4;
 });
