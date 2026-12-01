@@ -50,10 +50,30 @@ declare module '@invintusmedia/tomp4' {
     /** ISO 639-2 */
     language?: string;
     audioCodec?: 'aac' | 'mp3';
+    /** Your own AAC encoder: used before WebCodecs and the MP3 fallback (not with audioCodec: 'mp3') */
+    audioEncoder?: AudioEncoderFactory;
     concurrency?: number;
     retries?: number;
     stallMs?: number;
     fetch?: typeof fetch;
+  }
+  /** An AAC-LC encoder the host supplies. */
+  export interface AudioEncoderFactory {
+    create(o: { channels: number; sampleRate: number; bitrate: number }): HostAudioEncoder | Promise<HostAudioEncoder>;
+  }
+  export interface HostAudioEncoder {
+    /** AudioSpecificConfig (or an ES descriptor holding one); may be set after the first frames */
+    asc?: Uint8Array;
+    /**
+     * Samples the decoder shows before the first input sample (priming). Default 1024, FFmpeg's:
+     * the first frame is priming and N samples in give ceil((N + 1024) / 1024) frames.
+     */
+    delay?: number;
+    /** Interleaved samples in, raw AAC frames (1024 samples each, no ADTS) out */
+    push(samples: Float32Array): Uint8Array[] | Promise<Uint8Array[]>;
+    /** The frames still inside */
+    flush(): Uint8Array[] | Promise<Uint8Array[]>;
+    close?(): void;
   }
   export interface DescribedResult {
     bytes: number;
@@ -80,7 +100,7 @@ declare module '@invintusmedia/tomp4' {
   /** Make a described file. Rejects (after discarding what was written) on failure or cancel. */
   export function createDescribedDownload(options: DescribedOptions): Promise<DescribedResult>;
   /** What this browser can do, in plain words */
-  export function describedDownloadSupport(o?: { sampleRate?: number; channels?: number }): Promise<DescribedSupport>;
+  export function describedDownloadSupport(o?: { sampleRate?: number; channels?: number; audioEncoder?: AudioEncoderFactory }): Promise<DescribedSupport>;
   export interface PlanOptions {
     /** The programme's length, seconds */
     duration: number;
