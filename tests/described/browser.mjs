@@ -80,6 +80,8 @@ const c1 = `${media.url}/c1.mp3`, c2 = `${media.url}/c2.mp3`;
 const cues = [];
 for (let t = 2.3, i = 0; t < seconds - 2; t += long ? 37.7 : 9.1, i++) cues.push({ id: `c${i}`, start: Number(t.toFixed(2)), pause: i % 3 !== 2, audioUrl: i % 2 ? c1 : c2 });
 
+// playwright's WebKit runs in private contexts, which have no OPFS: whatever the library picks there
+const storage = which === 'webkit' ? undefined : 'opfs';
 const b = await driver();
 console.log(`# ${b.name}`);
 let failed = 0;
@@ -87,11 +89,12 @@ const check = async (name, fn) => {
   try { const info = await fn(); console.log(`ok   ${name}${info ? `: ${info}` : ''}`); } catch (e) { failed++; console.log(`FAIL ${name}: ${e.stack || e}`); }
 };
 
-async function one({ label, source, mode, dur, list = cues, prefer = 'opfs', tol = 12, slack = 1, extra = {} }) {
+async function one({ label, source, mode, dur, list = cues, prefer = storage, tol = 12, slack = 1, extra = {} }) {
   const f = `${label}.mp4`;
   const res = await b.call('run', { o: { source: `${media.url}/${source}`, cues: list, mode, ...extra }, prefer, name: f, post: `${site.url}/post?f=${f}` });
   const file = join(dir, f);
   assert.ok(existsSync(file));
+  assert.equal(res.size, res.r.bytes, 'file size');
   assert.equal(M.decodeErrors(file), '');
   const stream = mode === 'dual' ? 1 : 0;
   const info = M.probe(file);
@@ -106,7 +109,8 @@ async function one({ label, source, mode, dur, list = cues, prefer = 'opfs', tol
     assert.ok(Math.abs(flashes.length - dur) <= slack, `${flashes.length} flashes`);
     const ms = beeps.map((t, i) => (t - flashes[i]) * 1000);
     const worst = Math.max(...ms.map(Math.abs));
-    assert.ok(worst <= tol, `beep - flash: ${ms.slice(0, 400).map((y) => y.toFixed(1)).join(' ')}`);
+    // a beep at 0:00 has no silence before it, so its start measures up to a frame early in some decoders
+    assert.ok(worst <= tol || (Math.abs(ms[0]) <= 21 && ms.slice(1).every((y) => Math.abs(y) <= tol)), `beep - flash: ${ms.slice(0, 400).map((y) => y.toFixed(1)).join(' ')}`);
     msg = `sync ${Math.min(...ms).toFixed(1)}..${Math.max(...ms).toFixed(1)} ms (first ${ms[0].toFixed(1)}, middle ${ms[ms.length >> 1].toFixed(1)}, last ${ms.at(-1).toFixed(1)}), `;
     if (mode === 'extended') {
       const shift = (t) => res.r.holds.reduce((s, h) => (h.at <= t + 1e-6 ? s + h.seconds : s), t);
@@ -122,6 +126,7 @@ async function one({ label, source, mode, dur, list = cues, prefer = 'opfs', tol
 
 try {
   await b.goto(`${site.url}/tests/described/browser.html`);
+  console.log(`AAC encoder: ${(await b.call('aac')).join(', ')}`);
   if (long) await check(`HLS extended, ${seconds} s`, () => one({ label: 'he', source: 'hls/loop.m3u8', mode: 'extended', dur: seconds, tol: 40, slack: seconds / 600 }));
   else {
   await check('HLS extended', () => one({ label: 'he', source: 'hls/media.m3u8', mode: 'extended', dur: seconds }));
@@ -134,8 +139,8 @@ try {
   await check('discontinuities', () => one({ label: 'disc', source: 'disc/media.m3u8', mode: 'extended', dur: 30, list: cues.filter((c) => c.start < 28), tol: 30 }));
   await check('audio only', () => one({ label: 'au', source: 'hls/media.m3u8', mode: 'audio', dur: seconds }));
   await check('cancel leaves nothing', async () => {
-    const r = await b.call('cancelled', { o: { source: `${media.url}/hls/media.m3u8`, cues, mode: 'extended' } });
-    assert.deepEqual([r.error, r.state, r.left], ['AbortError', 'removed', []]);
+    const r = await b.call('cancelled', { o: { source: `${media.url}/hls/media.m3u8`, cues, mode: 'extended' }, prefer: storage });
+    assert.deepEqual([r.error, r.state, r.left], ['AbortError', storage ? 'removed' : 'aborted', []]);
   });
   await check('the browser plays what it made, held frames included', async () => {
     const out = await M.serve(dir);

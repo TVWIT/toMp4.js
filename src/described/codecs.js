@@ -373,16 +373,17 @@ export const webCodecs = {
 
   /** An AAC encoder when the browser has one that works, else MP3. `want`: 'aac' | 'mp3' to insist. */
   async encoder({ sampleRate, channels, bitrate = 160000, want }) {
+    let failed;
     if (want !== 'mp3' && typeof AudioEncoder !== 'undefined') {
       for (const b of [...new Set([bitrate, ...AAC_BITRATES])]) {
         if (!(await supports(AudioEncoder, aacEncoderConfig(sampleRate, channels, b)))) continue;
         try {
           const delay = await aacEncoderDelay(sampleRate, channels, b, await aacDecoderOffset());
           return new WebAacEncoder({ sampleRate, channels, bitrate: b, delay });
-        } catch { /* says it can and cannot: try the next */ }
+        } catch (e) { failed = e; /* says it can and cannot: try the next */ }
       }
     }
-    if (want === 'aac') throw new UnsupportedMediaError('This browser has no AAC encoder.');
+    if (want === 'aac') throw Object.assign(new UnsupportedMediaError('This browser has no AAC encoder.'), { cause: failed });
     if (![48000, 44100, 32000, 24000, 22050, 16000].includes(sampleRate)) throw new UnsupportedMediaError(`Audio at ${sampleRate} Hz cannot be encoded in this browser.`);
     return new JsMp3Encoder({ sampleRate, channels, bitrate });
   },

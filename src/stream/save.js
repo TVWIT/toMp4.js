@@ -24,6 +24,9 @@ function writeError(e) {
   return new SaveError(`The file could not be written: ${e?.message || e}`, 'write_failed', e);
 }
 
+/** Safari writes a view's whole ArrayBuffer, not just the view (27.2): hand it exactly the bytes. */
+const exact = (b) => (b.byteLength === b.buffer.byteLength ? b : b.slice());
+
 class BaseTarget {
   constructor(kind) { this.kind = kind; this.position = 0; this.state = 'open'; }
   async save() {}
@@ -33,11 +36,11 @@ class BaseTarget {
 class WritableTarget extends BaseTarget {
   constructor(kind, handle, writable) { super(kind); this.handle = handle; this._w = writable; }
   async write(chunk) {
-    try { await this._w.write({ type: 'write', position: this.position, data: chunk }); } catch (e) { throw writeError(e); }
+    try { await this._w.write({ type: 'write', position: this.position, data: exact(chunk) }); } catch (e) { throw writeError(e); }
     this.position += chunk.length;
   }
   async writeAt(position, chunk) {
-    try { await this._w.write({ type: 'write', position, data: chunk }); } catch (e) { throw writeError(e); }
+    try { await this._w.write({ type: 'write', position, data: exact(chunk) }); } catch (e) { throw writeError(e); }
   }
   async close() {
     try { await this._w.close(); } catch (e) { throw writeError(e); }
@@ -159,7 +162,7 @@ export class MemoryTarget extends BaseTarget {
     if (this.position + chunk.length > this.limit) {
       throw new SaveError(`This browser cannot save files over ${Math.round(this.limit / 1048576)} MB. Use a current Chrome, Edge, Safari or Firefox window that is not private.`, 'too_large');
     }
-    if (!this._head) this._head = chunk.slice(); else this._parts.push(new Blob([chunk]));
+    if (!this._head) this._head = chunk.slice(); else this._parts.push(new Blob([exact(chunk)]));
     this.position += chunk.length;
   }
   async writeAt(position, chunk) {
