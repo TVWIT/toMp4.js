@@ -31,7 +31,9 @@ jobs:
           - { os: ubuntu-latest, browser: firefox }
           - { os: macos-latest, browser: chrome, seconds: 14400 }
           - { os: windows-latest, browser: msedge, seconds: 14400 }
-    name: ${{ matrix.browser }} on ${{ matrix.os }}${{ matrix.seconds && ' (4 h)' || '' }}
+          - { os: macos-latest, browser: safari, seconds: 3600 }
+          - { os: windows-latest, browser: firefox, seconds: 3600 }
+    name: ${{ matrix.browser }} on ${{ matrix.os }}${{ matrix.seconds && format(' ({0} s)', matrix.seconds) || '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:

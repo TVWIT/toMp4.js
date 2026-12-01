@@ -3,8 +3,37 @@
 import { createDescribedDownload, describedDownloadSupport, openSaveTarget } from '/src/index.js';
 import { webCodecs } from '/src/described/codecs.js';
 
+/** The save dialog cannot be driven; its file handle can: one from OPFS has the same interface. */
+async function fakePicker(name) {
+  const root = await navigator.storage.getDirectory();
+  window.showSaveFilePicker = async () => root.getFileHandle(name, { create: true });
+  return root;
+}
+const has = async (root, name) => { for await (const n of root.keys()) if (n === name) return (await (await root.getFileHandle(name)).getFile()).text(); return null; };
+
+/** What a cancel and a failure leave behind at the place the viewer picked: new, and replacing a file. */
+window.picked = async ({ o, failing }) => {
+  const out = {};
+  for (const [label, existing] of [['new', false], ['replaced', true]]) {
+    for (const how of ['cancel', 'fail']) {
+      const name = `${label}-${how}.mp4`;
+      const root = await fakePicker(name);
+      if (existing) { const w = await (await root.getFileHandle(name, { create: true })).createWritable(); await w.write('old contents'); await w.close(); }
+      const ctl = new AbortController();
+      const target = await openSaveTarget({ suggestedName: name });
+      let error = null;
+      try {
+        await createDescribedDownload({ ...o, ...(how === 'fail' ? { source: failing, retries: 1, backoffMs: 10 } : {}), target, signal: ctl.signal, onProgress: (p) => { if (how === 'cancel' && p.phase === 'media' && p.seconds > 5) ctl.abort(); } });
+      } catch (e) { error = e.name; }
+      out[`${label} ${how}`] = [target.kind, error, await has(root, name)];
+    }
+  }
+  return out;
+};
+
 /** Upload target: the finished file is read back from the real target and posted to the runner. */
 window.run = async ({ o, prefer, name, post }) => {
+  if (prefer === 'file') await fakePicker(name);
   const t0 = performance.now();
   const support = await describedDownloadSupport();
   const target = await openSaveTarget({ suggestedName: name, prefer });

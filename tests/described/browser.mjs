@@ -10,7 +10,7 @@
  *     macOS: drives Safari through safaridriver (sudo safaridriver --enable)
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, createWriteStream, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, createWriteStream, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -145,6 +145,14 @@ try {
   await check('44.1 kHz mono', () => one({ label: 'mono', source: 'mono/media.m3u8', mode: 'extended', dur: 20, list: cues.filter((c) => c.start < 18), tol: 20 }));
   await check('discontinuities', () => one({ label: 'disc', source: 'disc/media.m3u8', mode: 'extended', dur: 30, list: cues.filter((c) => c.start < 28), tol: 30 }));
   await check('audio only', () => one({ label: 'au', source: 'hls/media.m3u8', mode: 'audio', dur: seconds }));
+  if (['chrome', 'msedge', 'chromium'].includes(which)) {
+    await check('HLS extended, to a picked file', () => one({ label: 'hp', source: 'hls/media.m3u8', mode: 'extended', dur: seconds, prefer: 'file' }));
+    await check('a picked file: cancel and failure leave no file, or the old one', async () => {
+      writeFileSync(join(dir, 'hls', 'broken.m3u8'), readFileSync(join(dir, 'hls', 'media.m3u8'), 'utf8').replace('p0_0003.ts', 'gone.ts'));
+      const r = await b.call('picked', { o: { source: `${media.url}/hls/media.m3u8`, cues, mode: 'extended' }, failing: `${media.url}/hls/broken.m3u8` });
+      assert.deepEqual(r, { 'new cancel': ['file', 'AbortError', null], 'new fail': ['file', 'DownloadError', null], 'replaced cancel': ['file', 'AbortError', 'old contents'], 'replaced fail': ['file', 'DownloadError', 'old contents'] });
+    });
+  }
   await check('cancel leaves nothing', async () => {
     const r = await b.call('cancelled', { o: { source: `${media.url}/hls/media.m3u8`, cues, mode: 'extended' }, prefer: storage });
     assert.deepEqual([r.error, r.state, r.left], ['AbortError', storage ? 'removed' : 'aborted', []]);
