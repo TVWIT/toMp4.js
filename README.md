@@ -166,12 +166,17 @@ button.onclick = async () => {
     target, signal, onProgress,
   })
   await target.save('video.mp4')
+  // browser storage only: the stored copy stays until dispose(). give the browser time to copy it out first
+  setTimeout(() => target.dispose?.(), 10 * 60 * 1000)
 }
 ```
 
 - `pause: true` cues hold the picture while they play (`extended`); `pause: false` cues play over the ducked programme. `described` and `dual` keep the programme's timing, so they list the pausing cues in `result.omitted`.
 - The described track is AAC where the browser can encode it, else MP3. `describedDownloadSupport()` says which, in plain words.
-- Saves through the save dialog where there is one (Chrome, Edge), else through browser storage (Safari, Firefox). A failed or cancelled download is discarded.
+- The file runs to the end of the picture or of the programme's sound, whichever is later, and the last picture stays up. Sound after the picture ends is in every track: the described one, and in `dual` the original too, whole.
+- Saves through the save dialog where there is one (Chrome, Edge), else through browser storage (Safari, Firefox, and frames of another origin than the page's, where the dialog is not allowed). A failed or cancelled download is discarded.
+- `target.dispose()` deletes the copy in browser storage (`target.kind === 'opfs'`; there is none to delete otherwise). Not called, the copy goes when a later download starts after its tab has closed.
+- Among HLS variants, one whose `CODECS` is not H.264 (HEVC, AV1) is only taken when there is nothing else.
 - Not supported: live, encrypted, fMP4 or separate-audio HLS; HEVC in TS; fragmented MP4.
 
 ### what it does

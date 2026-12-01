@@ -73,6 +73,7 @@ export function findBox(data, type, start = 0, end = data.length) {
     
     const headerSize = size === 1 ? 16 : 8;
     const actualSize = size === 1 ? readUint64(data, offset + 8) : size;
+    if (actualSize < headerSize) break; // damaged: it would never advance
     
     if (btype === type) {
       return { offset, size: actualSize, headerSize };
@@ -96,6 +97,7 @@ export function findAllBoxes(data, type, start = 0, end = data.length) {
     
     const headerSize = size === 1 ? 16 : 8;
     const actualSize = size === 1 ? readUint64(data, offset + 8) : size;
+    if (actualSize < headerSize) break; // damaged: it would never advance
     
     if (btype === type) {
       boxes.push({ offset, size: actualSize, headerSize });
@@ -392,9 +394,9 @@ export function parseEsds(data, offset, size) {
  */
 export function parseElst(data, offset) {
   const version = data[offset + 8];
-  const count = readUint32(data, offset + 12);
-  const entries = [];
   let pos = offset + 16;
+  const count = Math.min(readUint32(data, offset + 12), Math.max(0, Math.floor((data.length - pos) / (version === 1 ? 20 : 12)))); // no more than there are
+  const entries = [];
   for (let i = 0; i < count; i++) {
     if (version === 1) {
       entries.push({

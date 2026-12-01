@@ -379,7 +379,7 @@ export function parseAvcSps(sps) {
   if (poc === 0) b.ue();
   else if (poc === 1) {
     b.bit(); b.se(); b.se();
-    for (let n = b.ue(); n > 0; n--) b.se();
+    for (let n = Math.min(255, b.ue()); n > 0; n--) b.se(); // (255 is the most there can be)
   }
   b.ue(); b.bit();
   const w = b.ue() + 1, h = b.ue() + 1, frameOnly = b.bit();

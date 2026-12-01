@@ -11,7 +11,7 @@
  * @module stream/hls-source
  */
 import { HlsStream, parsePlaylistText, resolveAudioRendition } from '../hls.js';
-import { fetchBytes, prefetchOrdered, DownloadError } from './fetch.js';
+import { fetchBytes, prefetchOrdered, cleanUrl, DownloadError } from './fetch.js';
 import { TsDemuxer, UnsupportedMediaError } from './ts-demux.js';
 import { avcSampleEntry, aacConfig } from './mp4-writer.js';
 
@@ -29,6 +29,26 @@ export function frameSeconds(dts) {
   if (dts.length < 10) return null;
   const mean = (dts[dts.length - 1] - dts[0]) / (dts.length - 1);
   return mean > 1 / 130 && mean < 1 / 4 && dts.every((t, i) => i === 0 || Math.abs(t - dts[i - 1] - mean) < 0.0011) ? mean : null;
+}
+
+/** A frame of the most common format: one damaged header must not decide the track's. */
+function typical(audio) {
+  const n = new Map();
+  let best = null;
+  for (const f of audio) {
+    const k = `${f.sampleRate} ${f.channels} ${f.objectType}`;
+    const e = n.get(k) || { f, n: 0 };
+    n.set(k, e);
+    if (++e.n > (best?.n || 0)) best = e;
+  }
+  return best?.f || null;
+}
+
+/** The frames whose timestamps fit the run they are in: a damaged one must not decide where zero is. */
+function inPlace(audio) {
+  const at = audio.map((f, i) => f.pts - i * f.samples * CLOCK / f.sampleRate);
+  const middle = [...at].sort((x, y) => x - y)[at.length >> 1];
+  return audio.filter((_, i) => Math.abs(at[i] - middle) < CLOCK);
 }
 
 export class HlsTsSource {
@@ -52,7 +72,9 @@ export class HlsTsSource {
     let mediaUrl = this.url;
     let pl = parsePlaylistText(await text(mediaUrl), mediaUrl);
     if (pl.variants.length) {
-      const stream = new HlsStream(this.url, pl.variants);
+      // TS here is H.264: pick among the variants that are not declared as something else
+      const h264 = pl.variants.filter((v) => !/(^|,)\s*(hvc1|hev1|dvh1|dvhe|av01|vp09|mp4v)/i.test(v.codecs || ''));
+      const stream = new HlsStream(this.url, h264.length ? h264 : pl.variants);
       stream.audioRenditions = pl.audioRenditions;
       stream.select(this.o.quality || 'highest');
       const v = stream.selected;
@@ -87,14 +109,14 @@ export class HlsTsSource {
     this.video = video.length ? { timescale: CLOCK } : null;
     this.frameSeconds = frameSeconds(video.map((s) => s.dts / CLOCK));
     // a stream can announce audio that starts in a later segment
-    const a = audio[0] || (demux.audioPid >= 0 ? await this._findAudio(signal) : null);
+    const a = typical(audio) || (demux.audioPid >= 0 ? await this._findAudio(signal) : null);
     this.audio = a ? {
       codec: a.codec, sampleRate: a.sampleRate, channels: a.channels, samplesPerFrame: a.samples,
       config: a.codec === 'aac' ? aacConfig(a) : null,
     } : null;
     if (a?.codec === 'aac' && a.channels === 0) throw new UnsupportedMediaError('The AAC channel layout is not supported.');
     const min = (list) => list.reduce((m, s) => Math.min(m, s.pts), Infinity);
-    this._base = this.o.origin !== undefined ? this.o.origin * CLOCK : Math.min(min(video), min(audio));
+    this._base = this.o.origin !== undefined ? this.o.origin * CLOCK : Math.min(min(video), min(inPlace(audio)));
     this.origin = this._base / CLOCK;
     return this;
   }
@@ -109,15 +131,15 @@ export class HlsTsSource {
   async _findAudio(signal) {
     for (const s of this.segments.slice(1, 20)) {
       const { audio } = this._probe(await this._segment(s, signal));
-      if (audio.length) return audio[0];
+      if (audio.length) return typical(audio);
     }
     return null;
   }
 
   async _segment(s, signal) {
     const { fetch, retries, stallMs, backoffMs } = this.o;
-    const { bytes } = await fetchBytes(s.url, { fetch, retries, stallMs, backoffMs, signal, range: s.range || undefined });
-    if (!isTs(bytes)) throw new DownloadError(`Not an MPEG-TS segment: ${s.url}`, { code: 'bad_segment', url: s.url });
+    const { bytes } = await fetchBytes(s.url, { fetch, retries, stallMs, backoffMs, signal, range: s.range || undefined, exact: true });
+    if (!isTs(bytes)) throw new DownloadError(`Not an MPEG-TS segment: ${cleanUrl(s.url)}`, { code: 'bad_segment', url: s.url });
     return bytes;
   }
 
@@ -141,7 +163,7 @@ export class HlsTsSource {
   async *batches(signal) {
     const demux = new TsDemuxer();
     let base = this._base, rebase = false;
-    let lastDts = null, delta = 3003, videoEnd = 0, audioEnd = 0;
+    let lastDts = null, delta = 3003, videoEnd = 0, audioEnd = 0, lastAudio = null;
     let pendingVideo = [], pendingAudio = []; // after a discontinuity, until its first picture is known
     const emit = (video, audio) => {
       const outV = [], outA = [];
@@ -154,7 +176,9 @@ export class HlsTsSource {
         outV.push({ data: s.data, pts: s.pts - base, dts: s.dts - base, duration: delta, key: s.key, params, sps, pps });
       }
       for (const f of audio) {
-        audioEnd = Math.max(audioEnd, f.pts - base);
+        const t = f.pts - base;
+        if (lastAudio === null || Math.abs(t - lastAudio) < CLOCK) audioEnd = t + f.samples * CLOCK / f.sampleRate; // (not a stray timestamp)
+        lastAudio = t;
         outA.push({ ...f, time: (f.pts - base) / CLOCK });
       }
       return { video: outV, audio: outA };
@@ -188,7 +212,7 @@ export class HlsTsSource {
         ready.video.push(...r.video);
         ready.audio.push(...r.audio);
       };
-      if (s.discontinuity) {
+      if (s.discontinuity && s !== this.segments[0]) { // (there is nothing before the first one to join)
         demux.flush();
         move(demux.take());
         if (rebase) { settle(true); move({ video: [], audio: [] }); }

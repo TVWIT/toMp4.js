@@ -10,6 +10,8 @@
  */
 const PACKET = 188;
 const WRAP = 2 ** 33;
+/** Far past any real access unit; a PES that never ends must not fill the memory. */
+const MAX_PES = 64 * 1024 * 1024;
 
 export class UnsupportedMediaError extends Error {
   constructor(message) { super(message); this.name = 'UnsupportedMediaError'; this.code = 'unsupported_media'; }
@@ -133,6 +135,7 @@ export class TsDemuxer {
     } else if (this._pes[kind]) {
       this._pes[kind].parts.push(payload);
       this._pes[kind].n += payload.length;
+      if (this._pes[kind].n > MAX_PES) throw new UnsupportedMediaError('The stream is damaged (a frame that does not end).');
     }
     const cur = this._pes[kind];
     if (cur && cur.need && cur.n >= cur.need) { // bounded PES: complete
@@ -234,6 +237,7 @@ export class TsDemuxer {
     }
     if (pts === null) { // the rest of the previous picture (e.g. a second field)
       const last = this.video[this.video.length - 1];
+      if (last && last.data.length + data.length > MAX_PES) throw new UnsupportedMediaError('The stream is damaged (a frame that does not end).');
       if (last) last.data = concat([last.data, data]);
       return;
     }
@@ -247,24 +251,25 @@ export class TsDemuxer {
       const joined = concat([c.data, d]);
       const h = this._header(joined, 0);
       if (h && h.size <= joined.length) {
-        this._audioFrame(joined, 0, h, c.pts);
+        this._audioFrame(joined, 0, h, c.pts, c.derived);
         d = joined.subarray(h.size);
-      } else if (h && pts === null) { this._carry = { data: joined, pts: c.pts }; return; }
+      } else if (h && pts === null) { this._carry = { ...c, data: joined }; return; }
     }
     let t = pts ?? this._nextAudioPts;
     if (t === null) return;
-    let i = 0;
+    let i = 0, derived = pts === null; // the PES's timestamp is its first frame's; the others' are worked out from it
     while (i < d.length) {
       const h = this._header(d, i);
       if (!h) {
         if (d.length - i < 7) { // maybe a header cut short
-          if (d[i] === 0xFF) { this._carry = { data: d.slice(i), pts: t }; return; }
+          if (d[i] === 0xFF) { this._carry = { data: d.slice(i), pts: t, derived }; return; }
         }
         i++;
         continue;
       }
-      if (i + h.size > d.length) { this._carry = { data: d.slice(i), pts: t }; break; }
-      this._audioFrame(d, i, h, t);
+      if (i + h.size > d.length) { this._carry = { data: d.slice(i), pts: t, derived }; break; }
+      this._audioFrame(d, i, h, t, derived);
+      derived = true;
       t += h.samples * 90000 / h.sampleRate;
       i += h.size;
     }
@@ -273,10 +278,10 @@ export class TsDemuxer {
 
   _header(d, i) { return this.audioCodec === 'mp3' ? mp3FrameHeader(d, i) : adtsHeader(d, i); }
 
-  _audioFrame(d, i, h, pts) {
+  _audioFrame(d, i, h, pts, derived) {
     this._nextAudioPts = pts + h.samples * 90000 / h.sampleRate;
     this.audio.push({
-      data: d.slice(i + (h.header || 0), i + h.size), pts, codec: this.audioCodec, sampleRate: h.sampleRate,
+      data: d.slice(i + (h.header || 0), i + h.size), pts, derived, codec: this.audioCodec, sampleRate: h.sampleRate,
       channels: h.channels, objectType: h.objectType || 0, samples: h.samples, header: this.audioCodec === 'mp3' ? d.slice(i, i + 4) : null,
     });
   }

@@ -16,6 +16,13 @@ export class DownloadError extends Error {
   }
 }
 
+/** A URL fit for an error message: no query (signed URLs carry keys there), fragment or login. */
+export function cleanUrl(url) {
+  const s = String(url);
+  if (!/^https?:/i.test(s)) return /^\w+:/.test(s) ? `${s.split(':')[0]}:` : s.replace(/[?#].*$/s, '');
+  return s.replace(/[?#].*$/s, '').replace(/^(\w+:\/\/)[^/]*@/, '$1');
+}
+
 export function throwIfAborted(signal) {
   if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException('Cancelled', 'AbortError');
 }
@@ -38,6 +45,7 @@ const RETRYABLE = (s) => s === 408 || s === 425 || s === 429 || s >= 500;
  * @param {string} url
  * @param {object} [o]
  * @param {[number, number]} [o.range] first and last byte, inclusive
+ * @param {boolean} [o.exact] the whole range or a failure: without it a range may end early at the end of the file
  * @param {AbortSignal} [o.signal]
  * @param {number} [o.retries=6]
  * @param {number} [o.stallMs=30000] give up on an attempt that sends nothing for this long
@@ -46,7 +54,7 @@ const RETRYABLE = (s) => s === 408 || s === 425 || s === 429 || s >= 500;
  * @returns {Promise<{bytes: Uint8Array, total: number|null}>} total: the file's size, with a range
  */
 export async function fetchBytes(url, o = {}) {
-  const { range, signal, retries = 6, stallMs = 30000, backoffMs = 500 } = o;
+  const { range, exact = false, signal, retries = 6, stallMs = 30000, backoffMs = 500 } = o;
   const doFetch = o.fetch || globalThis.fetch;
   for (let attempt = 0; ; attempt++) {
     throwIfAborted(signal);
@@ -64,21 +72,36 @@ export async function fetchBytes(url, o = {}) {
       });
       body = res.body;
       if (!res.ok) {
-        failure = new DownloadError(`HTTP ${res.status} for ${url}`, { code: 'http', status: res.status, url });
+        failure = new DownloadError(`HTTP ${res.status} for ${cleanUrl(url)}`, { code: 'http', status: res.status, url });
         if (!(RETRYABLE(res.status) || (res.status === 404 && attempt < 1))) failure.final = true;
         throw failure;
       }
       let total = null;
       if (range) {
         if (res.status !== 206) {
-          failure = new DownloadError(`The server ignored a byte-range request for ${url}`, { code: 'no_range', status: res.status, url });
+          failure = new DownloadError(`The server ignored a byte-range request for ${cleanUrl(url)}`, { code: 'no_range', status: res.status, url });
           failure.final = true;
           throw failure;
         }
         total = Number(/\/(\d+)\s*$/.exec(res.headers.get('content-range') || '')?.[1]) || null;
       }
-      const expected = range ? (total !== null ? Math.min(range[1], total - 1) : range[1]) - range[0] + 1
-        : res.headers.get('content-encoding') ? null : Number(res.headers.get('content-length')) || null;
+      // The fewest bytes a whole body can have. A range is sent as it is (fetch asks for no encoding
+      // with one), but may stop at the end of the file. A whole file can be compressed, and then
+      // Content-Length is the compressed size; cross-origin the page sees Content-Length and not
+      // Content-Encoding. So a longer body is fine, and where the encoding could be hidden so is one
+      // shorter by what gzip adds to data it cannot shrink. (Cut connections also fail in the browser.)
+      const { least, most } = (() => {
+        if (range) {
+          const all = range[1] - range[0] + 1;
+          const want = exact || total === null ? all : Math.min(all, total - range[0]);
+          return { least: exact || total !== null ? want : 0, most: want };
+        }
+        const len = Number(res.headers.get('content-length')) || 0;
+        const encoding = res.headers.get('content-encoding');
+        if (encoding && encoding !== 'identity') return { least: 0, most: Infinity };
+        const hidden = !encoding && res.type !== 'basic';
+        return { least: hidden ? len - 64 - Math.ceil(len / 2048) : len, most: Infinity };
+      })();
       const chunks = [];
       let n = 0;
       reader = body?.getReader?.();
@@ -95,8 +118,8 @@ export async function fetchBytes(url, o = {}) {
         chunks.push(b);
         n = b.length;
       }
-      if (expected !== null && n !== expected && !(range && total === null && n < expected)) {
-        throw new DownloadError(`Short read (${n} of ${expected} bytes) from ${url}`, { code: 'truncated', url });
+      if (n < least || n > most) {
+        throw new DownloadError(`${n < least ? 'Short' : 'Long'} read (${n} bytes, not ${n < least ? least : most}) from ${cleanUrl(url)}`, { code: 'truncated', url });
       }
       if (chunks.length === 1) return { bytes: chunks[0], total };
       const out = new Uint8Array(n);
@@ -114,7 +137,8 @@ export async function fetchBytes(url, o = {}) {
     }
     if (failure.final || attempt >= retries) {
       if (failure instanceof DownloadError) throw failure;
-      throw new DownloadError(`Download failed: ${failure?.message || failure} (${url})`, { url, cause: failure });
+      const why = String(failure?.message || failure).split(url).join(cleanUrl(url));
+      throw new DownloadError(`Download failed: ${why} (${cleanUrl(url)})`, { url, cause: failure });
     }
     await pause(Math.min(15000, backoffMs * 2 ** attempt) * (0.75 + Math.random() * 0.5), signal);
   }

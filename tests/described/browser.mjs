@@ -16,6 +16,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { gzipSync } from 'node:zlib';
 import * as M from './media.mjs';
 
 const [, , which = 'chromium', secondsArg = '60'] = process.argv;
@@ -74,7 +75,14 @@ M.makeHls(join(dir, 'mono'), { seconds: 20, rate: 44100, mono: true });
 M.makeHls(join(dir, 'disc'), { seconds: 10, parts: 3 });
 M.makeClip(join(dir, 'c1.mp3'), 1.2);
 M.makeClip(join(dir, 'c2.mp3'), 2);
-const media = await M.serve(dir); // another origin, as a CDN is
+// a compressed playlist (a page of another origin sees its Content-Length, not its encoding), one that gzip
+// makes longer, and a server that sends half of a range
+const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
+const gz = (text) => (req, res) => { const b = gzipSync(text()); res.writeHead(200, { ...CORS, 'content-encoding': 'gzip', 'content-length': b.length, 'content-type': 'application/vnd.apple.mpegurl' }); res.end(b); };
+const half = (req, res) => { const [, a, b] = /(\d+)-(\d+)/.exec(req.headers.range).map(Number), n = (b - a + 1) >> 1; res.writeHead(206, { ...CORS, 'content-length': n, 'content-range': `bytes ${a}-${a + n - 1}/99999999` }); res.end(Buffer.alloc(n)); };
+const media = await M.serve(dir, () => null, { // another origin, as a CDN is
+  '/hls/gz.m3u8': gz(() => `${readFileSync(join(dir, 'hls', 'media.m3u8'))}${'# padding\n'.repeat(500)}`), '/tiny': gz(() => '#EXTM3U'), '/half': half,
+});
 const site = await M.serve(root, () => null, { '/post': post });
 const c1 = `${media.url}/c1.mp3`, c2 = `${media.url}/c2.mp3`;
 const cues = [];
@@ -151,6 +159,18 @@ try {
       writeFileSync(join(dir, 'hls', 'broken.m3u8'), readFileSync(join(dir, 'hls', 'media.m3u8'), 'utf8').replace('p0_0003.ts', 'gone.ts'));
       const r = await b.call('picked', { o: { source: `${media.url}/hls/media.m3u8`, cues, mode: 'extended' }, failing: `${media.url}/hls/broken.m3u8` });
       assert.deepEqual(r, { 'new cancel': ['file', 'AbortError', null], 'new fail': ['file', 'DownloadError', null], 'replaced cancel': ['file', 'AbortError', 'old contents'], 'replaced fail': ['file', 'DownloadError', 'old contents'] });
+    });
+  }
+  await check('compressed and short responses from another origin', async () => {
+    const info = await one({ label: 'gz', source: 'hls/gz.m3u8', mode: 'audio', dur: seconds });
+    assert.equal(await b.call('get', { url: `${media.url}/tiny` }), 7);
+    assert.equal(await b.call('get', { url: `${media.url}/half`, range: [0, 9999], exact: true }), 'truncated');
+    return info;
+  });
+  if (['chrome', 'msedge', 'chromium'].includes(which)) {
+    await check('a frame of another origin saves through browser storage', async () => {
+      const other = await M.serve(root);
+      try { assert.deepEqual(await b.call('framed', `${other.url}/tests/described/frame.html`), ['opfs', 'opfs', 1000]); } finally { await other.close(); }
     });
   }
   await check('cancel leaves nothing', async () => {

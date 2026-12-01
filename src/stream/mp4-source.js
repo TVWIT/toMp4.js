@@ -16,6 +16,8 @@ import { UnsupportedMediaError, mp3FrameHeader } from './ts-demux.js';
 const BATCH_SECONDS = 6;
 const BATCH_BYTES = 8 * 1024 * 1024;
 const GAP = 128 * 1024;
+/** Far past any real file (a 24 h file's index is about 60 MB); a damaged size must not be fetched or walked. */
+const MAX_MOOV = 256 * 1024 * 1024, MAX_SAMPLES = 2 ** 25;
 
 /** One trak: header facts, and a cursor over its sample tables that needs no per-sample objects. */
 class Mp4Track {
@@ -39,8 +41,10 @@ class Mp4Track {
     const stsd = need('stsd', stbl);
     this.stsd = moov.slice(stsd.offset, stsd.offset + stsd.size);
     const v = new DataView(moov.buffer, moov.byteOffset, moov.byteLength);
+    const ROW = { stts: 8, ctts: 8, stsc: 12, stss: 4, stco: 4, co64: 8 };
     const table = (type) => {
       const b = inside(type, stbl);
+      if (b && v.getUint32(b.offset + 12) * ROW[type] > b.size - 16) throw new UnsupportedMediaError(`The MP4 is damaged (${type}).`);
       return b ? { at: b.offset + 16, n: v.getUint32(b.offset + 12), version: moov[b.offset + 8], box: b } : null;
     };
     this.v = v;
@@ -53,6 +57,7 @@ class Mp4Track {
     this.fixedSize = v.getUint32(stsz.offset + 12);
     this.count = v.getUint32(stsz.offset + 16);
     this.sizesAt = stsz.offset + 20;
+    if (this.count > MAX_SAMPLES || (!this.fixedSize && this.count * 4 > stsz.size - 20)) throw new UnsupportedMediaError('The MP4 is damaged (stsz).');
     this.stco = table('stco');
     this.co64 = this.stco ? null : table('co64');
     if (!this.stco && !this.co64) throw new UnsupportedMediaError('The MP4 has no chunk offsets.');
@@ -154,15 +159,15 @@ export class Mp4RangeSource {
     this.origin = 0;
   }
 
-  async _range(from, to, signal) { // inclusive
+  async _range(from, to, signal, exact = true) { // inclusive
     const { fetch, retries, stallMs, backoffMs } = this.o;
-    return fetchBytes(this.url, { range: [from, to], fetch, retries, stallMs, backoffMs, signal });
+    return fetchBytes(this.url, { range: [from, to], exact, fetch, retries, stallMs, backoffMs, signal });
   }
 
   async open(signal) {
     let pos = 0, total = null, moov = null;
     for (let guard = 0; guard < 200 && !moov; guard++) {
-      const r = await this._range(pos, pos + 65535, signal);
+      const r = await this._range(pos, pos + 65535, signal, false);
       total = r.total ?? total;
       const b = r.bytes, v = new DataView(b.buffer, b.byteOffset, b.byteLength);
       let o = 0;
@@ -174,13 +179,14 @@ export class Mp4RangeSource {
         if (size < 8) throw new UnsupportedMediaError('Not an MP4 file.');
         if (type === 'moof') throw new UnsupportedMediaError('Fragmented MP4 files are not supported.');
         if (type === 'moov') {
+          if (size > MAX_MOOV) throw new UnsupportedMediaError('The MP4 index is too large.');
           moov = size <= b.length - o ? b.slice(o, o + size) : (await this._range(pos + o, pos + o + size - 1, signal)).bytes;
           break;
         }
         o += size;
       }
       pos += o;
-      if (!moov && (o < 8 || (total !== null && pos >= total))) throw new UnsupportedMediaError('The MP4 has no moov box.');
+      if (!moov && (o < 8 || !Number.isSafeInteger(pos) || (total !== null && pos >= total))) throw new UnsupportedMediaError('The MP4 has no moov box.');
     }
     if (!moov) throw new UnsupportedMediaError('The MP4 has no moov box.');
     this.size = total;

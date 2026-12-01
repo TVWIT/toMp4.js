@@ -70,8 +70,8 @@ const DIR = 'tomp4-downloads';
 
 /** Files in browser storage whose tab has gone (a crash, or a finished download). */
 async function cleanUp(dir) {
-  const held = new Set((await navigator.locks?.query?.().catch(() => null))?.held?.map((l) => l.name) || []);
-  if (!navigator.locks) return;
+  let held;
+  try { held = new Set((await navigator.locks.query()).held.map((l) => l.name)); } catch { return; } // cannot tell whose files these are: leave them
   for await (const name of dir.keys()) {
     if (!held.has(`${DIR}/${name}`)) await dir.removeEntry(name).catch(() => {});
   }
@@ -188,9 +188,14 @@ function clickDownload(url, name) {
   a.remove();
 }
 
+/** Browsers refuse the save dialog in a frame of another origin than the page's. */
+function mayShowDialog() {
+  try { return !window.top || window.top === window || Boolean(window.top.document); } catch { return false; }
+}
+
 /** 'file' | 'opfs' | 'memory': where this browser would save (OPFS may still refuse in private windows). */
 export function saveKind() {
-  if (typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function') return 'file';
+  if (typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function' && mayShowDialog()) return 'file';
   if (typeof navigator !== 'undefined' && navigator.storage?.getDirectory) return 'opfs';
   return 'memory';
 }
@@ -227,16 +232,25 @@ async function openOpfs(estimatedBytes) {
 
 /**
  * Open a place to save to. Call it straight from the click: the save dialog needs the gesture.
- * Rejects with an AbortError when the viewer closes the dialog.
+ * Rejects with an AbortError when the viewer closes the dialog. Where the dialog is not allowed (a frame
+ * of another origin, or too late after the click) the file goes to browser storage, unless `prefer` is 'file'.
  * @param {{suggestedName: string, mime?: string, estimatedBytes?: number, prefer?: 'file'|'opfs'|'memory', memoryLimit?: number}} o
  */
 export async function openSaveTarget({ suggestedName, mime = 'video/mp4', estimatedBytes, prefer, memoryLimit }) {
-  const kind = prefer || saveKind();
+  let kind = prefer || saveKind();
   if (kind === 'file') {
     const ext = /\.[a-z0-9]+$/i.exec(suggestedName)?.[0] || '.mp4';
-    const handle = await window.showSaveFilePicker({ suggestedName, types: [{ accept: { [mime]: [ext] } }] });
-    const wasEmpty = (await handle.getFile()).size === 0;
-    return new PickedFileTarget(handle, await handle.createWritable(), wasEmpty);
+    let handle = null;
+    try {
+      handle = await window.showSaveFilePicker({ suggestedName, types: [{ accept: { [mime]: [ext] } }] });
+    } catch (e) {
+      if (prefer || e?.name !== 'SecurityError') throw e;
+    }
+    if (handle) {
+      const wasEmpty = (await handle.getFile()).size === 0;
+      return new PickedFileTarget(handle, await handle.createWritable(), wasEmpty);
+    }
+    kind = 'opfs';
   }
   if (kind === 'opfs') {
     try {

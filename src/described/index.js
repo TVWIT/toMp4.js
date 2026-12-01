@@ -31,22 +31,33 @@ const MODES = {
 
 const isPlaylist = (u) => /\.m3u8($|[?#])|format=m3u8/i.test(u);
 
-/** Length in seconds of an MP3 (every frame header, ID3 and the info frame skipped), or null. */
+/**
+ * Length in seconds of an MP3 (every frame header, ID3 and the info frame skipped), or null for
+ * anything else: other formats hold bytes that look like an MP3 frame header here and there.
+ */
 export function mp3Seconds(d) {
+  const tag4 = (o) => String.fromCharCode(...d.subarray(o, o + 4));
+  if (['RIFF', 'OggS', 'fLaC'].includes(tag4(0)) || tag4(4) === 'ftyp') return null;
   let o = 0;
   if (d[0] === 0x49 && d[1] === 0x44 && d[2] === 0x33) o = 10 + ((d[6] & 127) << 21 | (d[7] & 127) << 14 | (d[8] & 127) << 7 | (d[9] & 127));
-  let samples = 0, rate = 0, n = 0;
+  /** A frame at `at` with another of the same kind right behind it (which random bytes do not have). */
+  const pair = (at) => {
+    const h = mp3FrameHeader(d, at), next = h && mp3FrameHeader(d, at + h.size);
+    return next && next.sampleRate === h.sampleRate && next.samples === h.samples;
+  };
+  let samples = 0, rate = 0, n = 0, between = 0, inSync = false;
   while (o + 4 <= d.length) {
     const h = mp3FrameHeader(d, o);
-    if (!h) { o++; continue; }
+    if (!h || (rate && h.sampleRate !== rate) || !(inSync || pair(o))) { inSync = false; between++; o++; continue; }
+    inSync = true;
     const tag = o + 4 + h.sideInfo;
-    const info = n === 0 && ['Xing', 'Info'].includes(String.fromCharCode(...d.subarray(tag, tag + 4)));
+    const info = n === 0 && ['Xing', 'Info'].includes(tag4(tag));
     if (!info) samples += h.samples;
     rate ||= h.sampleRate;
     n++;
     o += h.size;
   }
-  return n > 1 && rate ? samples / rate : null;
+  return n > 1 && between < d.length / 2 ? samples / rate : null;
 }
 
 /**
@@ -81,20 +92,18 @@ class PcmAlign {
     const n = Math.round(seconds * this.rate);
     if (n > 0) this.lead = n; else this.skip = -n;
   }
-  /** @returns blocks ready to mix */
-  map(blocks) {
-    const out = [];
-    while (this.lead > 0) { const k = Math.min(this.lead, this.rate); out.push(this._zeros(k)); this.lead -= k; }
+  /** Blocks ready to mix, one at a time (a late start can be hours of silence). */
+  *map(blocks) {
+    while (this.lead > 0) { const k = Math.min(this.lead, this.rate); this.lead -= k; this.total += k; yield this._zeros(k); }
     for (let b of blocks) {
       if (this.skip) {
         const k = Math.min(this.skip, b[0].length);
         this.skip -= k;
         b = b.map((c) => c.subarray(k));
       }
-      if (b[0].length) out.push(toChannels(b, this.channels).map((c) => c.slice()));
+      this.total += b[0].length;
+      if (b[0].length) yield toChannels(b, this.channels).map((c) => c.slice());
     }
-    for (const b of out) this.total += b[0].length;
-    return out;
   }
   _zeros(n) { return Array.from({ length: this.channels }, () => new Float32Array(n)); }
   /** Silence up to `samples` in all. */
@@ -105,20 +114,39 @@ class PcmAlign {
 
 const SILENT_AAC = { 1: Uint8Array.of(0x00, 0xC8, 0x00, 0x80, 0x23, 0x80), 2: Uint8Array.of(0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80) };
 
+/** Independent timestamps in a row that must agree before a step in the audio clock is believed. */
+const AGREE = 3;
+/** Frames of another format in a row that make a format change, not damaged headers. */
+const FORMAT_RUN = 3;
+/** Frames held back at most while timestamps contradict each other. */
+const MAX_WAIT = 2048;
+
 /**
  * Programme audio frames as one gapless run. A gap in the source becomes silent frames and an
  * overlap drops frames, so every frame stays within three quarters of a frame of its own
  * timestamp for the whole file and errors never add up.
+ *
+ * A step in the timestamps counts once the next ones agree with it. Until then frames wait: when
+ * the clock goes back to where it was, the odd timestamps were damaged and their frames take
+ * their places in the sequence. Silence is made as it is asked for, so a long gap costs no memory.
  */
 class FrameClock {
   constructor(audio) {
     this.audio = audio;
+    this.channels = audio.channels;
     this.frameSeconds = audio.samplesPerFrame / audio.sampleRate;
     this.start = null;
     this.n = 0;
     this.inserted = 0;
     this.dropped = 0;
+    this.badTimes = 0;
+    this.damaged = 0;
+    this._odd = [];   // frames of another format
+    this._wait = [];  // frames whose time is not believed yet
+    this._run = 0;    // where in _wait the latest frames that agree with each other begin
+    this._stamps = 0; // and how many timestamps (not worked out from another) they have
   }
+
   silent(channels) {
     const a = this.audio;
     if (a.codec === 'mp3') {
@@ -131,18 +159,77 @@ class FrameClock {
     }
     return a.config[0] >> 3 === 2 ? SILENT_AAC[channels] || null : null;
   }
+
+  /** The time of the frame just given. */
+  get time() { return this.start + (this.n - 1) * this.frameSeconds; }
+
   *feed(frames) {
-    for (const f of frames) {
-      if (f.sampleRate && f.sampleRate !== this.audio.sampleRate) {
-        throw new UnsupportedMediaError(`The audio sample rate changes at ${Math.round(f.time)} s.`);
-      }
+    for (const f of frames) for (const g of this._format(f)) yield* this._place(g);
+  }
+
+  /** The source ended: what is still held back. */
+  *flush() {
+    for (const f of this._odd.splice(0)) yield* this._place(this._silence(f));
+    const w = this._wait.splice(0);
+    if (!w.length) return;
+    if (this.start === null) this.start = w[0].time;
+    const step = w[this._run].time - (this.start + (this.n + this._run) * this.frameSeconds);
+    yield* this._settle(w, Math.abs(step) < 1 ? this._run : w.length);
+  }
+
+  _silence(f) {
+    this.damaged++;
+    return { ...f, data: this.silent(this.channels) || f.data, channels: this.channels, sampleRate: this.audio.sampleRate, header: null };
+  }
+
+  /** Frames in the track's format; a stray header of another is damage, and its frame is silent. */
+  *_format(f) {
+    const rate = (x) => x.sampleRate || this.audio.sampleRate;
+    const odd = this._odd;
+    const fits = rate(f) === this.audio.sampleRate && f.channels === this.channels;
+    if (odd.length && (fits || rate(odd[0]) !== rate(f) || odd[0].channels !== f.channels)) {
+      for (const x of odd.splice(0)) yield this._silence(x);
+    }
+    if (fits) {
       if (f.header) this.header = f.header; else if (this.audio.codec === 'mp3') this.header ||= f.data.slice(0, 4);
-      if (this.start === null) this.start = f.time;
-      const late = (f.time - (this.start + this.n * this.frameSeconds)) / this.frameSeconds;
-      if (late < -0.75) { this.dropped++; continue; }
-      if (late > 0.75) {
-        const data = this.silent(f.channels) || f.data;
-        for (let k = Math.round(late); k > 0; k--) { this.n++; this.inserted++; yield { data, channels: f.channels }; }
+      yield f;
+      return;
+    }
+    odd.push(f);
+    if (odd.length < FORMAT_RUN) return;
+    if (rate(f) !== this.audio.sampleRate) throw new UnsupportedMediaError(`The audio sample rate changes at ${Math.round(odd[0].time)} s.`);
+    this.channels = f.channels;
+    if (f.header) this.header = f.header;
+    yield* odd.splice(0);
+  }
+
+  *_place(f) {
+    const w = this._wait, F = this.frameSeconds, prev = w[w.length - 1];
+    if (!prev || Math.abs(f.time - prev.time - F) > 0.75 * F) { this._run = w.length; this._stamps = 0; }
+    w.push(f);
+    if (!f.derived) this._stamps++;
+    const agreed = this._stamps >= AGREE;
+    if (this.start === null) {
+      if (agreed || w.length > MAX_WAIT) { this.start = w[this._run].time - this._run * F; yield* this._settle(w.splice(0), Infinity); }
+      return;
+    }
+    const late = f.time - (this.start + (this.n + w.length - 1) * F);
+    if (Math.abs(late) <= 0.75 * F || w.length > MAX_WAIT) yield* this._settle(w.splice(0), Infinity);
+    else if (agreed) yield* this._settle(w.splice(0), this._run);
+  }
+
+  /** Frames before `step` in sequence whatever their times say, the rest at their times. */
+  *_settle(frames, step) {
+    const F = this.frameSeconds;
+    for (let i = 0; i < frames.length; i++) {
+      const f = frames[i];
+      const late = (f.time - (this.start + this.n * F)) / F;
+      if (Math.abs(late) > 0.75) {
+        if (i < step) this.badTimes++;
+        else if (late < 0) { this.dropped++; continue; } else {
+          const data = this.silent(f.channels) || f.data;
+          for (let k = Math.round(late); k > 0; k--) { this.n++; this.inserted++; yield { data, channels: f.channels }; }
+        }
       }
       this.n++;
       yield f;
@@ -214,8 +301,7 @@ async function probeAudio(source, codecs, signal, runs) {
  *   On failure or cancel the target is aborted (nothing is left on disk) and the promise rejects.
  */
 export async function createDescribedDownload(o) {
-  const mode = MODES[o.mode || 'extended'];
-  if (!mode) throw new Error(`Unknown mode ${o.mode}`);
+  const mode = Object.hasOwn(MODES, o.mode || 'extended') ? MODES[o.mode || 'extended'] : null;
   const { target, signal, codecs = webCodecs, onProgress = () => {} } = o;
   const live = []; // codecs to close, whatever happens
   try {
@@ -224,7 +310,7 @@ export async function createDescribedDownload(o) {
     await target.close();
     return result;
   } catch (e) {
-    await target.abort?.();
+    try { await target.abort?.(); } catch { /* the failure below is the one to report */ }
     if (signal?.aborted) throwIfAborted(signal);
     throw e;
   } finally {
@@ -233,6 +319,7 @@ export async function createDescribedDownload(o) {
 
   async function build() {
     throwIfAborted(signal);
+    if (!mode) throw new Error(`Unknown mode ${o.mode}`);
     const net = { fetch: o.fetch, retries: o.retries, backoffMs: o.backoffMs, stallMs: o.stallMs };
     let bytesIn = 0;
     onProgress({ phase: 'prepare', seconds: 0, total: 0, bytes: 0 });
@@ -302,11 +389,14 @@ export async function createDescribedDownload(o) {
         encoded++;
       }
     };
+    let lastTurn = performance.now();
+    const breathe = async () => { if (performance.now() - lastTurn > 30) { await yieldToPage(); lastTurn = performance.now(); } };
     const mixIn = async (blocks) => {
       for (const b of blocks) {
         for (const out of await mixer.push(b)) if (out[0].length) await enc.push(out);
         await writeEncoded(enc.take());
         throwIfAborted(signal);
+        await breathe();
       }
     };
     const feed = async (frames) => {
@@ -346,6 +436,10 @@ export async function createDescribedDownload(o) {
     const dtsShift = (t) => { while (dh < holdTicks.length && t > holdTicks[dh].at) dhShift += holdTicks[dh++].n; return dhShift; };
     const entryIndex = new Map();
     let lastParams = null, lastDesc = 1, videoEnd = 0, audioEnd = 0, frames = 0;
+    const firstPicture = (pts) => { // a hold before the first picture has none to hold: it holds the first
+      const first = pts + T * 0.0005;
+      for (const h of holdTicks) if (h.at < first) h.at = first;
+    };
     const writeVideo = async (s) => {
       let desc = s.desc || 1;
       if (!source.video.stsd) {
@@ -363,50 +457,52 @@ export async function createDescribedDownload(o) {
         desc = lastDesc;
         if (frames === 0 && !s.key) return; // a stream that starts mid-GOP
       }
-      frames++;
+      if (frames++ === 0) firstPicture(s.pts);
       videoEnd = Math.max(videoEnd, s.pts + s.duration);
       await writer.writeSample(vTrack, s.data, { pts: s.pts + ptsShift(s.pts), dts: s.dts + dtsShift(s.dts), duration: s.duration, key: s.key, desc });
     };
 
     // ---- run
-    let lastTurn = performance.now();
+    /** Write a batch, interleaved in half-second chunks. `audio` is taken as it is written, so the silence for a gap is never all in memory. */
+    const write = async (video, audio) => {
+      const pull = () => { const r = audio.next(); return r.done ? null : { f: r.value, t: clock.time }; };
+      let vi = 0, a1 = clock ? pull() : null;
+      if (a1 && align.total === 0 && clock.n === 1) align.startAt(clock.start);
+      while (vi < video.length || a1) {
+        const t = Math.min(vi < video.length ? video[vi].dts / T : Infinity, a1 ? a1.t : Infinity) + 0.5;
+        for (; vi < video.length && video[vi].dts / T < t; vi++) await writeVideo(video[vi]);
+        const run = [];
+        for (; a1 && a1.t < t; a1 = pull()) run.push(a1.f);
+        await feed(run);
+        if (oTrack) for (const f of run) await writeOriginal(f);
+        if (dec) await mixIn(align.map(dec.take()));
+        if (run.length) audioEnd = a1 ? a1.t : clock.time + clock.frameSeconds;
+        throwIfAborted(signal);
+        await breathe();
+      }
+    };
     for await (const batch of source.batches(signal)) {
       throwIfAborted(signal);
       bytesIn += batch.bytes;
-      const run = clock ? [...clock.feed(batch.audio)] : [];
-      if (clock && run.length && clock.n === run.length) align.startAt(clock.start);
-      await feed(run);
-      if (run.length) audioEnd = clock.start + clock.n * clock.frameSeconds;
-      // interleave in half-second chunks
-      const video = mode.video ? batch.video : [];
-      let vi = 0, ai = 0;
-      const firstFrame = clock ? clock.n - run.length : 0;
-      const at = (i) => clock.start + (firstFrame + i) * clock.frameSeconds;
-      let t = Math.min(video.length ? video[0].dts / T : Infinity, run.length ? at(0) : Infinity);
-      while (vi < video.length || (oTrack && ai < run.length)) {
-        t += 0.5;
-        for (; vi < video.length && video[vi].dts / T < t; vi++) await writeVideo(video[vi]);
-        for (; oTrack && ai < run.length && at(ai) < t; ai++) await writeOriginal(run[ai]);
-        if (dec) await mixIn(align.map(dec.take()));
-      }
-      if (dec) await mixIn(align.map(dec.take()));
+      await write(mode.video ? batch.video : [], clock ? clock.feed(batch.audio) : null);
       if (!a) { // no programme audio: silence as long as the video
-        await mixIn([...align.padTo(Math.max(0, Math.round((videoEnd / T - 1) * rate)))]);
+        await mixIn(align.padTo(Math.max(0, Math.round((videoEnd / T - 1) * rate))));
       }
       const end = Math.max(videoEnd / T, audioEnd);
       onProgress({ phase: 'media', seconds: Math.min(end, source.duration), total: source.duration, bytes: bytesIn });
-      if (performance.now() - lastTurn > 30) { await yieldToPage(); lastTurn = performance.now(); }
+      await breathe();
     }
     throwIfAborted(signal);
+    if (clock) await write([], clock.flush());
     onProgress({ phase: 'finish', seconds: source.duration, total: source.duration, bytes: bytesIn });
     if (dec) { await dec.finish(); await mixIn(align.map(dec.take())); }
-    const programme = Math.max(mode.video ? videoEnd / T : 0, mode.video ? 0 : Math.max(audioEnd, 0));
+    // to the end of the picture or of the programme's sound, whichever is later (the last picture stays up)
+    const programme = Math.max(mode.video ? videoEnd / T : 0, audioEnd);
     if (mode.video && frames === 0) throw new UnsupportedMediaError('No video frames were found.');
-    // the described track runs exactly as long as the picture; a description still speaking at the
-    // end keeps the last picture up until it has finished
+    // a description still speaking at the end also keeps the last picture up until it has finished
     const tail = Math.max(0, plan.speechEnd - (programme + plan.added));
     const total = programme + plan.added + tail;
-    await mixIn([...align.padTo(Math.round((programme + tail) * rate))]);
+    await mixIn(align.padTo(Math.round((programme + tail) * rate)));
     for (const out of await mixer.finish()) if (out[0].length) await enc.push(out);
     await enc.finish();
     const want = Math.ceil((enc.delay + total * rate) / enc.samplesPerFrame) + 1;
@@ -424,7 +520,8 @@ export async function createDescribedDownload(o) {
     const warnings = [...source.warnings];
     if (clock?.inserted) warnings.push(`${(clock.inserted * clock.frameSeconds).toFixed(2)} s of missing programme audio is silent.`);
     if (clock?.dropped) warnings.push(`${(clock.dropped * clock.frameSeconds).toFixed(2)} s of overlapping programme audio was dropped.`);
-    const bad = live.reduce((n, c) => n + (c.bad || 0), 0);
+    if (clock?.badTimes) warnings.push(`${clock.badTimes} audio frames had a damaged timestamp and were kept in sequence.`);
+    const bad = live.reduce((n, c) => n + (c.bad || 0), 0) + (clock?.damaged || 0);
     if (bad) warnings.push(`${bad} damaged audio frames are silent.`);
     return {
       bytes: file.bytes, seconds: file.seconds, bytesIn, audioCodec: enc.kind, described: plan.voices.length, held: plan.holds.length, heldSeconds: plan.added,

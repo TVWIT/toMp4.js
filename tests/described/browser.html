@@ -2,6 +2,7 @@
 <script type="module">
 import { createDescribedDownload, describedDownloadSupport, openSaveTarget } from '/src/index.js';
 import { webCodecs } from '/src/described/codecs.js';
+import { fetchBytes } from '/src/stream/fetch.js';
 
 /** The save dialog cannot be driven; its file handle can: one from OPFS has the same interface. */
 async function fakePicker(name) {
@@ -102,5 +103,15 @@ window.play = async ({ url, times }) => {
   }
   return { duration: v.duration, luma };
 };
+/** Fetch with the library: how many bytes, or the error's code. */
+window.get = async ({ url, ...o }) => { try { return (await fetchBytes(url, { retries: 1, backoffMs: 1, ...o })).bytes.length; } catch (e) { return e.code; } };
+
+/** What tests/described/frame.html says, in a frame from `url`'s origin. */
+window.framed = (url) => new Promise((resolve) => {
+  const f = document.createElement('iframe');
+  addEventListener('message', (e) => { if (e.source === f.contentWindow) { f.remove(); resolve(e.data); } });
+  f.src = url;
+  document.body.append(f);
+});
 window.ready = true;
 </script>

@@ -81,6 +81,88 @@ declare module '@invintusmedia/tomp4' {
   export function createDescribedDownload(options: DescribedOptions): Promise<DescribedResult>;
   /** What this browser can do, in plain words */
   export function describedDownloadSupport(o?: { sampleRate?: number; channels?: number }): Promise<DescribedSupport>;
+  export interface PlanOptions {
+    /** The programme's length, seconds */
+    duration: number;
+    /** false: no held pictures; pausing cues are omitted */
+    holds?: boolean;
+    lead?: number;
+    tail?: number;
+    between?: number;
+    spacing?: number;
+    merge?: number;
+    /** Holds are rounded up to whole multiples of this (seconds) */
+    quantum?: number;
+  }
+  export interface CuePlan<C> {
+    /** When each clip speaks, seconds on the file's clock */
+    voices: { cue: C; at: number }[];
+    /** Held pictures: `at` on the programme's clock */
+    holds: { at: number; seconds: number; out: number; cues: number }[];
+    omitted: { cue: C; reason: 'needs_pause' | 'after_end' | 'invalid' }[];
+    moved: { cue: C; by: number }[];
+    /** Seconds held in all */
+    added: number;
+    /** When the last clip ends on the file's clock; -Infinity without clips */
+    speechEnd: number;
+    /** Programme time to file time */
+    toOutput(t: number): number;
+  }
+  /** Where every voice clip and every held picture goes (`seconds`: the clip's length). */
+  export function planCues<C extends { start: number; pause?: boolean; seconds: number }>(cues: C[], options: PlanOptions): CuePlan<C>;
+
+  /** What StreamMp4Writer writes to: appends, and patches of bytes already written. */
+  export interface StreamTarget {
+    position: number;
+    write(chunk: Uint8Array): Promise<void>;
+    writeAt(position: number, chunk: Uint8Array): Promise<void>;
+  }
+  export interface StreamMp4TrackOptions {
+    type: 'video' | 'audio';
+    timescale: number;
+    /** Sample entry boxes (avc1, mp4a, ...), or a whole stsd box instead */
+    sampleEntries?: Uint8Array[];
+    stsd?: Uint8Array | null;
+    width?: number;
+    height?: number;
+    /** ISO 639-2 */
+    language?: string;
+    name?: string;
+    enabled?: boolean;
+    alternateGroup?: number;
+    /** Mark the track as audio description */
+    describesVideo?: boolean;
+    /** Presentation zero on the track's media clock (timescale units); default its first sample */
+    origin?: number | null;
+  }
+  export interface StreamMp4Track {
+    readonly id: number;
+    readonly type: 'video' | 'audio';
+    readonly timescale: number;
+    /** Samples written */
+    readonly count: number;
+    width: number;
+    height: number;
+    origin: number | null;
+    /** Presented length in seconds (trims encoder padding), or null: to the end of the media */
+    presentedSeconds: number | null;
+  }
+  /** Streaming multi-track MP4 writer: media goes to the target as it arrives, the moov at the end. */
+  export class StreamMp4Writer {
+    constructor(target: StreamTarget, options?: { movieTimescale?: number; writeBytes?: number });
+    /** File offset of the next byte */
+    readonly position: number;
+    addTrack(options: StreamMp4TrackOptions): StreamMp4Track;
+    /** Register another sample entry; returns its index for writeSample's `desc` */
+    addSampleEntry(track: StreamMp4Track, entry: Uint8Array): number;
+    /** Append a sample; times in track timescale units, decode times ascending */
+    writeSample(track: StreamMp4Track, data: Uint8Array, sample: { dts: number; pts?: number; duration: number; key?: boolean; desc?: number }): Promise<void>;
+    /** Hold the last sample until `endPts` */
+    extendTo(track: StreamMp4Track, endPts: number): void;
+    /** Write the moov and patch the mdat size. Does not close the target. */
+    finish(): Promise<{ bytes: number; seconds: number }>;
+  }
+
   /** Open a place to save to. Call it straight from the click. */
   export function openSaveTarget(o: { suggestedName: string; mime?: string; estimatedBytes?: number; prefer?: 'file' | 'opfs' | 'memory'; memoryLimit?: number }): Promise<SaveTarget>;
   export function saveKind(): 'file' | 'opfs' | 'memory';

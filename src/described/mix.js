@@ -30,7 +30,7 @@ export class Limiter {
     this.env = 1;
     this.pos = 0;
     this.primed = 0;
-    this.active = 0;    // samples until the limiter is idle again
+    this.active = 0;    // samples until the limiter is idle again, counted from the last one over the ceiling
     this.minGain = 1;
     // sliding minimum over the look-ahead (monotonic queue of [index, gain])
     this.qi = new Float64Array(this.look + 2);
@@ -67,7 +67,7 @@ export class Limiter {
         let a = 0;
         for (const c of block) { const x = c[i] < 0 ? -c[i] : c[i]; if (x > a) a = x; }
         const g = a > this.ceiling ? this.ceiling / a : 1;
-        if (g < 1) this.active = L * 3 + Math.round(8 / this.release);
+        if (g < 1) this.active = L * 3 + Math.round(8 / this.release); else this.active--;
         while (this.qn && this.qg[(this.qh + this.qn - 1) % cap] >= g) this.qn--;
         const w = (this.qh + this.qn) % cap;
         this.qi[w] = this.n; this.qg[w] = g; this.qn++;
@@ -87,7 +87,6 @@ export class Limiter {
         this.pos = p + 1 === L ? 0 : p + 1;
         this.n++;
       }
-      this.active -= n;
       if (this.active <= 0) { this.env = 1; this.smooth.fill(1); this.sum = L; this.qn = 0; this.qh = 0; }
     }
     if (this.primed < L) { // drop the delay
