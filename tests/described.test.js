@@ -203,6 +203,7 @@ test('failures: retried, or a clean failure with no file', async () => {
     assert.equal(target.state, 'aborted');
     assert.ok(!existsSync(p('fail.mp4')));
     await s.close();
+    for (let i = 0; i < 100 && s.stats.open; i++) await new Promise((r) => setTimeout(r, 20)); // the server hears of a cut connection a moment later
     assert.equal(s.stats.open, 0);
   }
   // the disk fills up
