@@ -57,6 +57,22 @@ function concat(parts) {
   return out;
 }
 
+/** One PES packet as it comes in. The memory is used again for the next one. */
+class Pes {
+  constructor() { this.buf = new Uint8Array(65536); this.n = 0; this.need = 0; this.open = false; }
+  start() { this.n = 0; this.need = 0; this.open = true; }
+  add(d, from, to) {
+    const n = this.n + to - from;
+    if (n > this.buf.length) {
+      const b = new Uint8Array(Math.max(n, this.buf.length * 2));
+      b.set(this.buf.subarray(0, this.n));
+      this.buf = b;
+    }
+    this.buf.set(d.subarray(from, to), this.n);
+    this.n = n;
+  }
+}
+
 const same = (a, b) => a && b && a.length === b.length && a.every((x, i) => x === b[i]);
 
 export class TsDemuxer {
@@ -69,7 +85,7 @@ export class TsDemuxer {
     this.audioPid = -1;
     this.audioCodec = null;
     this.hasPmt = false;
-    this._pes = { video: null, audio: null };
+    this._pes = { video: new Pes(), audio: new Pes() };
     this._carry = null; // an incomplete audio frame {data, pts}
     this._nextAudioPts = null;
     this._ref = null;   // last timestamp, for unwrapping
@@ -96,11 +112,8 @@ export class TsDemuxer {
 
   /** The stream ended (or a discontinuity follows): finish the open PES packets. */
   flush() {
-    for (const kind of ['video', 'audio']) {
-      const p = this._pes[kind];
-      this._pes[kind] = null;
-      if (p) this._finishPes(kind, p);
-    }
+    this._finishPes('video');
+    this._finishPes('audio');
     this._carry = null;
   }
 
@@ -126,23 +139,16 @@ export class TsDemuxer {
     const kind = pid === this.videoPid ? 'video' : pid === this.audioPid ? 'audio' : null;
     if (!kind) return;
     if (d[o + 3] & 0xC0) throw new UnsupportedMediaError('The stream is scrambled.');
-    const payload = d.subarray(p, end);
+    const pes = this._pes[kind];
     if (start) {
-      const prev = this._pes[kind];
-      this._pes[kind] = { parts: [payload], n: payload.length, need: 0 };
-      if (prev) this._finishPes(kind, prev);
-      const h = payload;
-      if (h.length >= 6) { const len = (h[4] << 8) | h[5]; if (len) this._pes[kind].need = len + 6; }
-    } else if (this._pes[kind]) {
-      this._pes[kind].parts.push(payload);
-      this._pes[kind].n += payload.length;
-      if (this._pes[kind].n > MAX_PES) throw new UnsupportedMediaError('The stream is damaged (a frame that does not end).');
+      this._finishPes(kind);
+      pes.start();
+      if (end - p >= 6) { const len = (d[p + 4] << 8) | d[p + 5]; if (len) pes.need = len + 6; }
     }
-    const cur = this._pes[kind];
-    if (cur && cur.need && cur.n >= cur.need) { // bounded PES: complete
-      this._pes[kind] = null;
-      this._finishPes(kind, cur);
-    }
+    if (!pes.open) return;
+    pes.add(d, p, end);
+    if (pes.n > MAX_PES) throw new UnsupportedMediaError('The stream is damaged (a frame that does not end).');
+    if (pes.need && pes.n >= pes.need) this._finishPes(kind); // bounded PES: complete
   }
 
   _pat(s) {
@@ -193,8 +199,11 @@ export class TsDemuxer {
     } else this._far = { v, n: 1 };
   }
 
-  _finishPes(kind, pes) {
-    const b = concat(pes.parts);
+  _finishPes(kind) {
+    const pes = this._pes[kind];
+    if (!pes.open) return;
+    pes.open = false;
+    const b = pes.buf.subarray(0, pes.n); // (what is kept of it is copied)
     if (b.length < 9 || b[0] !== 0 || b[1] !== 0 || b[2] !== 1) return;
     let pts = null, dts = null;
     if (b[7] & 0x80) pts = this._ts(b, 9);

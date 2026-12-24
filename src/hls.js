@@ -2,6 +2,20 @@
  * HLS Playlist Parser and Downloader
  * Handles master playlists, variant selection, and segment downloading
  */
+import { fetchBytes, prefetchOrdered } from './stream/fetch.js';
+
+/** Fetch every segment, six at a time and with retries: a recording has thousands. */
+async function fetchSegments(segments, onSegment = () => {}) {
+  const get = (url, init) => fetch(url, { ...init, credentials: 'same-origin' });
+  const out = [], pulse = {};
+  const load = async (seg, signal) => {
+    const { bytes } = await fetchBytes(seg.url || seg, { signal, fetch: get, pulse });
+    onSegment();
+    return bytes;
+  };
+  for await (const bytes of prefetchOrdered(segments, load, { concurrency: 6, maxAhead: Infinity, maxBytes: Number.MAX_SAFE_INTEGER })) out.push(bytes);
+  return out;
+}
 
 /**
  * Represents a quality variant in an HLS stream
@@ -318,11 +332,7 @@ async function downloadMediaSegments(mediaUrl, options = {}) {
     toDownload = toDownload.slice(0, options.maxSegments);
   }
 
-  const buffers = await Promise.all(toDownload.map(async (seg) => {
-    const r = await fetch(seg.url || seg);
-    if (!r.ok) throw new Error(`Audio segment failed: ${r.status}`);
-    return new Uint8Array(await r.arrayBuffer());
-  }));
+  const buffers = await fetchSegments(toDownload);
 
   let initBytes = null;
   if (initSegmentUrl) {
@@ -347,7 +357,8 @@ function resolveAudioRendition(stream, variant) {
   const renditions = stream.audioRenditions;
   if (!renditions || renditions.length === 0) return null;
   const grp = variant && variant.audioGroup;
-  return renditions.find(a => grp && a.groupId === grp)
+  return renditions.find(a => grp && a.groupId === grp && a.isDefault)
+      || renditions.find(a => grp && a.groupId === grp)
       || renditions.find(a => a.isDefault)
       || renditions[0];
 }
@@ -430,20 +441,11 @@ async function downloadHls(source, options = {}) {
 
   // Download segments with progress tracking
   let completedSegments = 0;
-  const buffers = await Promise.all(
-    toDownload.map(async (seg, i) => {
-      const url = seg.url || seg; // Handle both HlsSegment objects and plain URLs
-      const resp = await fetch(url);
-      if (!resp.ok) {
-        throw new Error(`Segment ${i + 1} failed: ${resp.status}`);
-      }
-      const buffer = new Uint8Array(await resp.arrayBuffer());
-      completedSegments++;
-      const percent = Math.round((completedSegments / totalSegments) * 50); // Download is 0-50%
-      log(`Downloading: ${percent}%`, { phase: 'download', percent, segment: completedSegments, totalSegments });
-      return buffer;
-    })
-  );
+  const buffers = await fetchSegments(toDownload, () => {
+    completedSegments++;
+    const percent = Math.round((completedSegments / totalSegments) * 50); // Download is 0-50%
+    log(`Downloading: ${percent}%`, { phase: 'download', percent, segment: completedSegments, totalSegments });
+  });
 
   // If CMAF/fMP4 playlist includes an init segment, prepend it so the combined
   // buffer starts with ftyp+moov and conversion can succeed.
@@ -490,7 +492,8 @@ async function downloadHls(source, options = {}) {
       try {
         combined._hlsAudioData = await downloadMediaSegments(rendition.url, options);
       } catch (e) {
-        log(`Audio rendition fetch failed (${e.message}); continuing video-only`);
+        if (stream.selected.audioGroup) throw e; // the variant has no sound of its own: no silent file
+        log(`Audio rendition fetch failed (${e.message}); continuing with the variant's own audio`);
       }
     }
   }

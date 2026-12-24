@@ -38,6 +38,24 @@ export function makeHls(dir, o) {
   return list;
 }
 
+/** HLS in `dir` with the audio as a rendition of its own, as inv-stream makes it. Same options as makeHls; master.m3u8. */
+export function makeSplitHls(dir, o) {
+  mkdirSync(dir, { recursive: true });
+  const out = ['', ''];
+  const parts = o.parts || 1;
+  for (let p = 0; p < parts; p++) {
+    ff([...vf(o), ...enc(o), '-map', '0:v', '-map', '1:a', '-output_ts_offset', String(o.tsOffset?.[p] ?? 10 + p * 1000), '-f', 'hls', '-hls_time', '4', '-hls_list_size', '0', '-hls_playlist_type', 'vod',
+      '-var_stream_map', 'v:0,agroup:aud a:0,agroup:aud', '-hls_segment_filename', join(dir, `p${p}_%v_%04d.ts`), join(dir, `p${p}_%v.m3u8`)]);
+    out.forEach((_, k) => {
+      const lines = readFileSync(join(dir, `p${p}_${k}.m3u8`), 'utf8').split('\n').filter((l) => /^#EXTINF|\.ts$/.test(l)).join('\n');
+      out[k] += `${p && !o.untagged ? '#EXT-X-DISCONTINUITY\n' : ''}${lines}\n`;
+    });
+  }
+  out.forEach((text, k) => writeFileSync(join(dir, `${k ? 'audio' : 'video'}.m3u8`), `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n${text}#EXT-X-ENDLIST\n`));
+  writeFileSync(join(dir, 'master.m3u8'), '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Audio",DEFAULT=YES,URI="audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=320x180,AUDIO="aud"\nvideo.m3u8\n');
+  return join(dir, 'master.m3u8');
+}
+
 /** A VOD playlist that plays `dir`'s media `loops` times over, with a discontinuity at each join. */
 export function loopHls(dir, loops) {
   const lines = readFileSync(join(dir, 'media.m3u8'), 'utf8').split('\n').filter((l) => /^#EXTINF|\.ts$/.test(l)).join('\n');

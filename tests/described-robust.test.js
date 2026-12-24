@@ -557,7 +557,7 @@ test('storage: files of other tabs stay when the lock list cannot be read', asyn
 
 test('the described-download exports have types, and the README says how to delete a stored copy', () => {
   const types = readFileSync(new URL('../src/index.d.ts', import.meta.url), 'utf8');
-  for (const name of ['createDescribedDownload', 'describedDownloadSupport', 'planCues', 'openSaveTarget', 'saveKind', 'SaveError', 'StreamMp4Writer', 'DownloadError', 'UnsupportedMediaError']) {
+  for (const name of ['createDownload', 'createDescribedDownload', 'describedDownloadSupport', 'planCues', 'openSaveTarget', 'saveKind', 'SaveError', 'StreamMp4Writer', 'DownloadError', 'UnsupportedMediaError']) {
     assert.equal(typeof api[name], 'function');
     assert.match(types, new RegExp(`export (class|function) ${name}\\b`));
   }

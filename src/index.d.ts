@@ -29,7 +29,7 @@ declare module '@invintusmedia/tomp4' {
   }
   export interface DescribedProgress { phase: 'prepare' | 'media' | 'finish'; seconds: number; total: number; bytes: number; }
   export interface DescribedOptions {
-    /** HLS playlist (muxed H.264 + AAC/MP3 TS) or MP4 (byte ranges) */
+    /** HLS playlist (H.264 + AAC/MP3 TS) or MP4 (byte ranges) */
     source: string;
     cues: DescribedCue[];
     target: SaveTarget;
@@ -130,6 +130,27 @@ declare module '@invintusmedia/tomp4' {
   }
   /** Where every voice clip and every held picture goes (`seconds`: the clip's length). */
   export function planCues<C extends { start: number; pause?: boolean; seconds: number }>(cues: C[], options: PlanOptions): CuePlan<C>;
+
+  export interface DownloadOptions {
+    /** HLS playlist of a finished recording: H.264 + AAC/MP3 TS, the audio in the segments or in a rendition of its own */
+    source: string;
+    /** From openSaveTarget() */
+    target: SaveTarget;
+    /** HLS variant; default 'highest' */
+    quality?: string | number;
+    signal?: AbortSignal;
+    onProgress?(p: DescribedProgress): void;
+    /** ISO 639-2 */
+    language?: string;
+    /** Media held in memory, downloaded and not yet written. Default 16 MB */
+    maxBytes?: number;
+    concurrency?: number;
+    retries?: number;
+    stallMs?: number;
+    fetch?: typeof fetch;
+  }
+  /** Copy a recording into one MP4 as it downloads, in the same small memory whatever its length. Rejects (after discarding what was written) on failure or cancel. */
+  export function createDownload(options: DownloadOptions): Promise<{ bytes: number; bytesIn: number; seconds: number; warnings: string[] }>;
 
   /** What StreamMp4Writer writes to: appends, and patches of bytes already written. */
   export interface StreamTarget {

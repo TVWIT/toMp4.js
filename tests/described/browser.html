@@ -1,6 +1,6 @@
 <!doctype html><meta charset="utf-8"><title>described downloads</title>
 <script type="module">
-import { createDescribedDownload, describedDownloadSupport, openSaveTarget } from '/src/index.js';
+import { createDownload, createDescribedDownload, describedDownloadSupport, openSaveTarget } from '/src/index.js';
 import { webCodecs } from '/src/described/codecs.js';
 import { fetchBytes } from '/src/stream/fetch.js';
 
@@ -39,7 +39,7 @@ window.run = async ({ o, prefer, name, post }) => {
   const support = await describedDownloadSupport();
   const target = await openSaveTarget({ suggestedName: name, prefer });
   let peak = 0;
-  const r = await createDescribedDownload({ ...o, target, onProgress: () => { peak = Math.max(peak, performance.memory?.usedJSHeapSize || 0); } });
+  const r = await (o.mode === 'plain' ? createDownload : createDescribedDownload)({ ...o, target, onProgress: () => { peak = Math.max(peak, performance.memory?.usedJSHeapSize || 0); } });
   const ms = performance.now() - t0;
   const file = target.kind === 'memory' ? target.blob : await target.handle.getFile();
   if (post) await fetch(post, { method: 'POST', body: file });

@@ -29,7 +29,7 @@ async function driver() {
     const port = 9515;
     const proc = spawn('safaridriver', ['-p', String(port)], { stdio: 'inherit' });
     const call = async (method, path, body) => {
-      const r = await fetch(`http://127.0.0.1:${port}${path}`, { method, body: body ? JSON.stringify(body) : undefined, headers: { 'content-type': 'application/json' } });
+      const r = await fetch(`http://127.0.0.1:${port}${path}`, { method, body: body ? JSON.stringify(body) : undefined, headers: { 'content-type': 'application/json', connection: 'close' /* it drops one left idle while a file is checked */ } });
       const j = await r.json();
       if (j.value?.error) throw new Error(`${j.value.error}: ${j.value.message}`);
       return j.value;
@@ -73,6 +73,7 @@ if (long) M.loopHls(join(dir, 'hls'), Math.round(seconds / 60));
 M.makeMp4(join(dir, 'a.mp4'), { seconds: long ? 10 : seconds });
 M.makeHls(join(dir, 'mono'), { seconds: 20, rate: 44100, mono: true });
 M.makeHls(join(dir, 'disc'), { seconds: 10, parts: 3 });
+M.makeSplitHls(join(dir, 'split'), { seconds: 10, parts: 3 });
 M.makeClip(join(dir, 'c1.mp3'), 1.2);
 M.makeClip(join(dir, 'c2.mp3'), 2);
 // a compressed playlist (a page of another origin sees its Content-Length, not its encoding), one that gzip
@@ -94,7 +95,7 @@ const b = await driver();
 console.log(`# ${b.name}`);
 let failed = 0;
 const check = async (name, fn) => {
-  try { const info = await fn(); console.log(`ok   ${name}${info ? `: ${info}` : ''}`); } catch (e) { failed++; console.log(`FAIL ${name}: ${e.stack || e}`); }
+  try { const info = await fn(); console.log(`ok   ${name}${info ? `: ${info}` : ''}`); } catch (e) { failed++; console.log(`FAIL ${name}: ${e.stack || e}${e.cause ? ` (${e.cause})` : ''}`); }
 };
 
 async function one({ label, source, mode, dur, list = cues, prefer = storage, tol = 12, slack = 1, extra = {} }) {
@@ -142,6 +143,7 @@ async function one({ label, source, mode, dur, list = cues, prefer = storage, to
 try {
   await b.goto(`${site.url}/tests/described/browser.html`);
   console.log(`AAC encoder: ${(await b.call('aac')).join(', ')}`);
+  if (long) await check(`plain download, ${seconds} s`, () => one({ label: 'pl', source: 'hls/loop.m3u8', mode: 'plain', dur: seconds, list: [], tol: 40, slack: seconds / 600 }));
   if (long) await check(`HLS extended, ${seconds} s`, () => one({ label: 'he', source: 'hls/loop.m3u8', mode: 'extended', dur: seconds, tol: 40, slack: seconds / 600 }));
   else {
   await check('HLS extended', () => one({ label: 'he', source: 'hls/media.m3u8', mode: 'extended', dur: seconds }));
@@ -152,6 +154,7 @@ try {
   await check('HLS extended, built in memory', () => one({ label: 'hm', source: 'hls/media.m3u8', mode: 'extended', dur: seconds, prefer: 'memory' }));
   await check('44.1 kHz mono', () => one({ label: 'mono', source: 'mono/media.m3u8', mode: 'extended', dur: 20, list: cues.filter((c) => c.start < 18), tol: 20 }));
   await check('discontinuities', () => one({ label: 'disc', source: 'disc/media.m3u8', mode: 'extended', dur: 30, list: cues.filter((c) => c.start < 28), tol: 30 }));
+  await check('plain download, audio in a rendition of its own', () => one({ label: 'pl', source: 'split/master.m3u8', mode: 'plain', dur: 30, list: [], tol: 35 }));
   await check('audio only', () => one({ label: 'au', source: 'hls/media.m3u8', mode: 'audio', dur: seconds }));
   if (['chrome', 'msedge', 'chromium'].includes(which)) {
     await check('HLS extended, to a picked file', () => one({ label: 'hp', source: 'hls/media.m3u8', mode: 'extended', dur: seconds, prefer: 'file' }));
