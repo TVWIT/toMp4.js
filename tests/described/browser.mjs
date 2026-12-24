@@ -29,7 +29,7 @@ async function driver() {
     const port = 9515;
     const proc = spawn('safaridriver', ['-p', String(port)], { stdio: 'inherit' });
     const call = async (method, path, body) => {
-      const r = await fetch(`http://127.0.0.1:${port}${path}`, { method, body: body ? JSON.stringify(body) : undefined, headers: { 'content-type': 'application/json' } });
+      const r = await fetch(`http://127.0.0.1:${port}${path}`, { method, body: body ? JSON.stringify(body) : undefined, headers: { 'content-type': 'application/json', connection: 'close' /* it drops one left idle while a file is checked */ } });
       const j = await r.json();
       if (j.value?.error) throw new Error(`${j.value.error}: ${j.value.message}`);
       return j.value;
@@ -95,7 +95,7 @@ const b = await driver();
 console.log(`# ${b.name}`);
 let failed = 0;
 const check = async (name, fn) => {
-  try { const info = await fn(); console.log(`ok   ${name}${info ? `: ${info}` : ''}`); } catch (e) { failed++; console.log(`FAIL ${name}: ${e.stack || e}`); }
+  try { const info = await fn(); console.log(`ok   ${name}${info ? `: ${info}` : ''}`); } catch (e) { failed++; console.log(`FAIL ${name}: ${e.stack || e}${e.cause ? ` (${e.cause})` : ''}`); }
 };
 
 async function one({ label, source, mode, dur, list = cues, prefer = storage, tol = 12, slack = 1, extra = {} }) {
