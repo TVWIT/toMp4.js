@@ -9,21 +9,12 @@
  */
 import { Mp3Encoder } from '../mp3/encoder.js';
 import { mp3FrameHeader, UnsupportedMediaError } from '../stream/ts-demux.js';
+import { yieldToPage } from '../stream/fetch.js';
 import { aacConfig } from '../stream/mp4-writer.js';
 import { toChannels } from './mix.js';
 
 /** Encoder + decoder delay of the MP3 encoder, in samples (measured with ffmpeg's decoder). */
 export const MP3_DELAY = 1057;
-
-/** Give the page a turn (a macrotask that background tabs do not throttle). */
-export function yieldToPage() {
-  if (typeof MessageChannel === 'undefined') return new Promise((r) => setTimeout(r, 0));
-  return new Promise((resolve) => {
-    const c = new MessageChannel();
-    c.port1.onmessage = () => { c.port1.close(); resolve(); };
-    c.port2.postMessage(0);
-  });
-}
 
 /** Planar float32 channels of an AudioData, whatever its format. */
 function planes(data) {

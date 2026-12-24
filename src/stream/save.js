@@ -91,6 +91,7 @@ onmessage = async ({ data: m }) => {
         if (!n) { const e = new Error('no space'); e.name = 'QuotaExceededError'; throw e; }
         o += n;
       }
+      m.data.buffer.transfer?.(0);
     } else if (m.op === 'close') { h.flush(); h.close(); }
     postMessage({ id: m.id });
   } catch (e) { postMessage({ id: m.id, error: { name: e.name, message: e.message } }); }

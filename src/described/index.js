@@ -12,12 +12,13 @@
 import { HlsTsSource } from '../stream/hls-source.js';
 import { Mp4RangeSource } from '../stream/mp4-source.js';
 import { StreamMp4Writer, audioSampleEntry, aacConfig } from '../stream/mp4-writer.js';
-import { fetchBytes, prefetchOrdered, throwIfAborted, DownloadError } from '../stream/fetch.js';
+import { fetchBytes, prefetchOrdered, throwIfAborted, yieldToPage, DownloadError } from '../stream/fetch.js';
 import { mp3FrameHeader, UnsupportedMediaError } from '../stream/ts-demux.js';
+import { FrameClock, videoEntries, audioCopier } from '../stream/tracks.js';
 import { saveKind } from '../stream/save.js';
 import { planCues, PLAN_DEFAULTS } from './plan.js';
 import { Mixer, MIX_DEFAULTS, loudness, toChannels } from './mix.js';
-import { webCodecs, yieldToPage, HostAacEncoder } from './codecs.js';
+import { webCodecs, HostAacEncoder } from './codecs.js';
 
 export { planCues, PLAN_DEFAULTS, MIX_DEFAULTS, webCodecs };
 
@@ -110,140 +111,6 @@ class PcmAlign {
   /** Silence up to `samples` in all. */
   *padTo(samples) {
     while (this.total < samples) { const k = Math.min(samples - this.total, this.rate); this.total += k; yield this._zeros(k); }
-  }
-}
-
-const SILENT_AAC = { 1: Uint8Array.of(0x00, 0xC8, 0x00, 0x80, 0x23, 0x80), 2: Uint8Array.of(0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80) };
-
-/**
- * A step in the audio clock is believed when this many independent timestamps in a row agree on
- * it, over at least CONFIRM seconds (a damaged stretch can be a few PES packets long).
- */
-const AGREE = 3, CONFIRM = 2;
-/** Frames of another format in a row that make a format change, not damaged headers. */
-const FORMAT_RUN = 3;
-/** Frames held back at most while timestamps contradict each other. */
-const MAX_WAIT = 2048;
-
-/**
- * Programme audio frames as one gapless run. A gap in the source becomes silent frames and an
- * overlap drops frames, so every frame stays within three quarters of a frame of its own
- * timestamp for the whole file and errors never add up.
- *
- * A step in the timestamps counts once the next ones agree with it. Until then frames wait: when
- * the clock goes back to where it was, the odd timestamps were damaged and their frames take
- * their places in the sequence. Silence is made as it is asked for, so a long gap costs no memory.
- */
-class FrameClock {
-  constructor(audio) {
-    this.audio = audio;
-    this.channels = audio.channels;
-    this.frameSeconds = audio.samplesPerFrame / audio.sampleRate;
-    this.start = null;
-    this.n = 0;
-    this.inserted = 0;
-    this.dropped = 0;
-    this.badTimes = 0;
-    this.damaged = 0;
-    this._odd = [];   // frames of another format
-    this._wait = [];  // frames whose time is not believed yet
-    this._run = 0;    // where in _wait the latest frames that agree with each other begin
-    this._stamps = 0; // and how many timestamps (not worked out from another) they have
-  }
-
-  silent(channels) {
-    const a = this.audio;
-    if (a.codec === 'mp3') {
-      const h = this.header && mp3FrameHeader(this.header, 0);
-      if (!h) return null;
-      const f = new Uint8Array(h.size);
-      f.set(this.header);
-      f[1] |= 1; // no CRC
-      return f;
-    }
-    return a.config[0] >> 3 === 2 ? SILENT_AAC[channels] || null : null;
-  }
-
-  /** The time of the frame just given. */
-  get time() { return this.start + (this.n - 1) * this.frameSeconds; }
-
-  *feed(frames) {
-    for (const f of frames) for (const g of this._format(f)) yield* this._place(g);
-  }
-
-  /** The source ended: what is still held back. */
-  *flush() {
-    for (const f of this._odd.splice(0)) yield* this._place(this._silence(f));
-    const w = this._wait.splice(0);
-    if (!w.length) return;
-    if (this.start === null) this.start = this._typicalStart(w);
-    const step = w[this._run].time - (this.start + (this.n + this._run) * this.frameSeconds);
-    yield* this._settle(w, Math.abs(step) < 1 ? this._run : w.length);
-  }
-
-  /** Where most of the waiting frames say the run begins (no run was long enough to agree on it). */
-  _typicalStart(w) {
-    const at = w.map((f, i) => f.time - i * this.frameSeconds).sort((x, y) => x - y);
-    return at[at.length >> 1];
-  }
-
-  _silence(f) {
-    this.damaged++;
-    return { ...f, data: this.silent(this.channels) || f.data, channels: this.channels, sampleRate: this.audio.sampleRate, header: null };
-  }
-
-  /** Frames in the track's format; a stray header of another is damage, and its frame is silent. */
-  *_format(f) {
-    const rate = (x) => x.sampleRate || this.audio.sampleRate;
-    const odd = this._odd;
-    const fits = rate(f) === this.audio.sampleRate && f.channels === this.channels;
-    if (odd.length && (fits || rate(odd[0]) !== rate(f) || odd[0].channels !== f.channels)) {
-      for (const x of odd.splice(0)) yield this._silence(x);
-    }
-    if (fits) {
-      if (f.header) this.header = f.header; else if (this.audio.codec === 'mp3') this.header ||= f.data.slice(0, 4);
-      yield f;
-      return;
-    }
-    odd.push(f);
-    if (odd.length < FORMAT_RUN) return;
-    if (rate(f) !== this.audio.sampleRate) throw new UnsupportedMediaError(`The audio sample rate changes at ${Math.round(odd[0].time)} s.`);
-    this.channels = f.channels;
-    if (f.header) this.header = f.header;
-    yield* odd.splice(0);
-  }
-
-  *_place(f) {
-    const w = this._wait, F = this.frameSeconds, prev = w[w.length - 1];
-    if (!prev || Math.abs(f.time - prev.time - F) > 0.75 * F) { this._run = w.length; this._stamps = 0; }
-    w.push(f);
-    if (!f.derived) this._stamps++;
-    const agreed = this._stamps >= AGREE && (w.length - this._run) * F >= CONFIRM;
-    if (this.start === null) {
-      if (agreed || w.length > MAX_WAIT) { this.start = agreed ? w[this._run].time - this._run * F : this._typicalStart(w); yield* this._settle(w.splice(0), Infinity); }
-      return;
-    }
-    const late = f.time - (this.start + (this.n + w.length - 1) * F);
-    if (Math.abs(late) <= 0.75 * F || w.length > MAX_WAIT) yield* this._settle(w.splice(0), Infinity);
-    else if (agreed) yield* this._settle(w.splice(0), this._run);
-  }
-
-  /** Frames before `step` in sequence whatever their times say, the rest at their times. */
-  *_settle(frames, step) {
-    const F = this.frameSeconds;
-    for (let i = 0; i < frames.length; i++) {
-      const f = frames[i];
-      const late = (f.time - (this.start + this.n * F)) / F;
-      if (Math.abs(late) > 0.75) {
-        if (i < step) this.badTimes++;
-        else if (late < 0) { this.dropped++; continue; } else {
-          const data = this.silent(f.channels) || f.data;
-          for (let k = Math.round(late); k > 0; k--) { this.n++; this.inserted++; yield { data, channels: f.channels }; }
-        }
-      }
-      this.n++;
-      yield f;
-    }
   }
 }
 
@@ -391,7 +258,6 @@ export async function createDescribedDownload(o) {
     });
     const align = new PcmAlign(rate, probe.channels);
     const clock = a ? new FrameClock(a) : null;
-    const origEntries = new Map(a ? [[a.channels, 1]] : []);
     let dec = null, decChannels = null, encoded = 0;
     const oSilence = [];
 
@@ -423,13 +289,7 @@ export async function createDescribedDownload(o) {
         await dec.push([f]);
       }
     };
-    const writeOriginal = async (f) => {
-      if (!origEntries.has(f.channels)) {
-        origEntries.set(f.channels, writer.addSampleEntry(oTrack, audioSampleEntry({ ...a, channels: f.channels, config: a.codec === 'aac' ? aacConfig({ sampleRate: a.sampleRate, channels: f.channels }) : null })));
-      }
-      if (oTrack.count === 0) oTrack.origin = -Math.round(clock.start * a.sampleRate);
-      await writer.writeSample(oTrack, f.data, { dts: oTrack.count * a.samplesPerFrame, duration: a.samplesPerFrame, desc: f.desc || origEntries.get(f.channels) });
-    };
+    const writeOriginal = oTrack && audioCopier(writer, oTrack, clock);
 
     // ---- video path: samples after a hold move by it, the frame before it stays up meanwhile
     const T = source.video?.timescale || 90000;
@@ -447,29 +307,15 @@ export async function createDescribedDownload(o) {
       return s;
     };
     const dtsShift = (t) => { while (dh < holdTicks.length && t > holdTicks[dh].at) dhShift += holdTicks[dh++].n; return dhShift; };
-    const entryIndex = new Map();
-    let lastParams = null, lastDesc = 1, videoEnd = 0, audioEnd = 0, frames = 0;
+    const entry = vTrack && !source.video.stsd ? videoEntries(writer, vTrack, source) : (s) => s.desc || 1;
+    let videoEnd = 0, audioEnd = 0, frames = 0;
     const firstPicture = (pts) => { // a hold before the first picture has none to hold: it holds the first
       const first = pts + T * 0.0005;
       for (const h of holdTicks) if (h.at < first) h.at = first;
     };
     const writeVideo = async (s) => {
-      let desc = s.desc || 1;
-      if (!source.video.stsd) {
-        if (s.params !== lastParams) {
-          if (!s.sps || !s.pps.length) return; // before the first parameter sets: not decodable
-          const key = source.entryKey(s);
-          if (!entryIndex.has(key)) {
-            const e = source.entryFor(s);
-            entryIndex.set(key, writer.addSampleEntry(vTrack, e.entry));
-            if (!vTrack.width) { vTrack.width = e.width; vTrack.height = e.height; }
-          }
-          lastDesc = entryIndex.get(key);
-          lastParams = s.params;
-        }
-        desc = lastDesc;
-        if (frames === 0 && !s.key) return; // a stream that starts mid-GOP
-      }
+      const desc = entry(s);
+      if (!desc) return;
       if (frames++ === 0) firstPicture(s.pts);
       videoEnd = Math.max(videoEnd, s.pts + s.duration);
       await writer.writeSample(vTrack, s.data, { pts: s.pts + ptsShift(s.pts), dts: s.dts + dtsShift(s.dts), duration: s.duration, key: s.key, desc });

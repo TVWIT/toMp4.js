@@ -90,6 +90,14 @@ Clip times are presentation times:
 
 `tests/clip-sync.test.js` measures this on real encodes by content (frame MD5 / packet hash), not timestamps.
 
+### Plain downloads
+
+`createDownload()` (`src/stream/download.js`) copies a whole HLS recording into an MP4 on a `StreamTarget`, in memory that does not grow with its length:
+
+- `HlsTsSource` reads the audio from the video's segments or from a rendition of its own, both on one timeline. Renditions with different discontinuities are refused.
+- `maxBytes` bounds what is fetched ahead. Big buffers are given back with `free()` as soon as they are used: the garbage collector is too slow for gigabytes on a phone.
+- A segment that cannot be fetched fails the download. No holes, no silent files.
+
 ### Described downloads
 
 `createDescribedDownload()` (`src/described/`) reads a source batch by batch and writes a multi-track MP4 to a `StreamTarget`:

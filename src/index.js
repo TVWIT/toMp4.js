@@ -49,6 +49,7 @@ import { ArrayBufferTarget, FileSystemWritableTarget, canStreamToDisk, pickDownl
 // Described downloads (audio description muxed in the browser, streamed to disk)
 import { createDescribedDownload, describedDownloadSupport, planCues } from './described/index.js';
 import { openSaveTarget, saveKind, SaveError } from './stream/save.js';
+import { createDownload } from './stream/download.js';
 import { StreamMp4Writer } from './stream/mp4-writer.js';
 import { DownloadError } from './stream/fetch.js';
 import { UnsupportedMediaError } from './stream/ts-demux.js';
@@ -387,6 +388,7 @@ toMp4.version = '1.11.0';
 // Export
 export {
   toMp4,
+  createDownload,
   createDescribedDownload,
   describedDownloadSupport,
   planCues,

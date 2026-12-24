@@ -150,6 +150,34 @@ unregister()
 
 &nbsp;
 
+### download a recording, whatever its length
+
+`toMp4(url)` builds the file in memory, several times its size. For a whole recording use `createDownload`: it copies the media into an MP4 on disk as it arrives, so a five-hour event takes no more memory than a five-minute one.
+
+```js
+import { createDownload, openSaveTarget } from '@invintusmedia/tomp4'
+
+button.onclick = async () => {
+  const target = await openSaveTarget({ suggestedName: 'video.mp4' }) // first: the dialog needs the click
+  await createDownload({
+    source: 'https://example.com/master.m3u8',
+    target,
+    signal,                                                         // optional AbortSignal
+    onProgress: ({ seconds, total }) => bar.value = seconds / total,
+  })
+  await target.save('video.mp4')
+  // browser storage only: the stored copy stays until dispose(). give the browser time to copy it out first
+  setTimeout(() => target.dispose?.(), 10 * 60 * 1000)
+}
+```
+
+- H.264 with AAC or MP3 in MPEG-TS segments, the audio in them or in a rendition of its own (`#EXT-X-MEDIA`). Nothing is re-encoded.
+- Failed and stalled requests are retried. What cannot be fetched is an error, never a file with a hole or without sound.
+- `quality` picks the variant (default `'highest'`). `maxBytes` is how much media may wait in memory (default 16 MB).
+- Not supported: live, encrypted or fMP4 HLS; HEVC in TS.
+
+&nbsp;
+
 ### described downloads
 
 Put an audio description into a video in the browser: no server render, no video re-encode, streamed to disk.
@@ -160,7 +188,7 @@ import { createDescribedDownload, describedDownloadSupport, openSaveTarget } fro
 button.onclick = async () => {
   const target = await openSaveTarget({ suggestedName: 'video.mp4' }) // first: the dialog needs the click
   const result = await createDescribedDownload({
-    source: 'https://example.com/master.m3u8', // muxed H.264 + AAC TS, or an MP4 with byte ranges
+    source: 'https://example.com/master.m3u8', // H.264 + AAC TS, or an MP4 with byte ranges
     mode: 'extended',                          // 'described' | 'dual' | 'extended' | 'audio' | 'extended-audio'
     cues: [{ start: 12.5, pause: true, audioUrl: 'https://example.com/1.mp3' }],
     target, signal, onProgress,
@@ -196,7 +224,7 @@ button.onclick = async () => {
 - Saves through the save dialog where there is one (Chrome, Edge), else through browser storage (Safari, Firefox, and frames of another origin than the page's, where the dialog is not allowed). A failed or cancelled download is discarded.
 - `target.dispose()` deletes the copy in browser storage (`target.kind === 'opfs'`; there is none to delete otherwise). Not called, the copy goes when a later download starts after its tab has closed.
 - Among HLS variants, one whose `CODECS` is not H.264 (HEVC, AV1) is only taken when there is nothing else.
-- Not supported: live, encrypted, fMP4 or separate-audio HLS; HEVC in TS; fragmented MP4.
+- Not supported: live, encrypted or fMP4 HLS; HEVC in TS; fragmented MP4.
 
 ### what it does
 
