@@ -137,6 +137,8 @@ class PairDemuxer {
 /**
  * The segments of both renditions in the order to read them. Timestamps start again at a
  * discontinuity, in both renditions at once, so what lies between two of them stays together.
+ * Sound comes after the picture it belongs to (sorted by its middle): a jump of the clock shows in the
+ * picture, and has to be known by then.
  */
 function inOrder(video, audio) {
   const periods = (list) => {
@@ -145,9 +147,12 @@ function inOrder(video, audio) {
     return out;
   };
   const v = periods(video), a = periods(audio);
-  if (v.length !== a.length) throw new UnsupportedMediaError('The picture and the sound of this stream are not cut in the same places.');
-  return v.flatMap((list, k) => [...list, ...a[k]]
-    .sort((x, y) => x.startTime - y.startTime || Number(!!x.sound) - Number(!!y.sound))
+  if (v.length !== a.length || v.some((list, k) => Math.abs(list[0].startTime - a[k][0].startTime) > 30)) {
+    throw new UnsupportedMediaError('The picture and the sound of this stream are not cut in the same places.');
+  }
+  const at = (s, first) => s.startTime - first.startTime + (s.sound ? s.duration / 2 : 0);
+  return v.flatMap((list, k) => [...list.map((s) => [at(s, list[0]), s]), ...a[k].map((s) => [at(s, a[k][0]), s])]
+    .sort((x, y) => x[0] - y[0]).map((x) => x[1])
     .map((s, i) => ({ ...s, discontinuity: k > 0 && i === 0 })));
 }
 
@@ -160,11 +165,12 @@ export class HlsTsSource {
     this.url = url;
     this.o = o;
     this.warnings = [];
+    this._pulse = {};
   }
 
   _get(url, signal) {
     const { fetch, retries, stallMs, backoffMs } = this.o;
-    return fetchBytes(url, { fetch, retries, stallMs, backoffMs, signal });
+    return fetchBytes(url, { fetch, retries, stallMs, backoffMs, signal, pulse: this._pulse });
   }
 
   async open(signal) {
@@ -204,10 +210,11 @@ export class HlsTsSource {
     if (!(demux.v || demux).hasPmt) throw new UnsupportedMediaError('The segments are not MPEG-TS.');
     video.splice(0, video.length, ...videoTimes().push(video, true));
     if (!video.length && !audio.length) throw new UnsupportedMediaError('The first segment has no H.264 video and no AAC or MP3 audio.');
-    this.video = video.length ? { timescale: CLOCK } : null;
+    const { videoPid } = demux.v || demux, { audioPid } = demux.a || demux;
+    this.video = video.length || videoPid >= 0 ? { timescale: CLOCK } : null;
     this.frameSeconds = frameSeconds(video.map((s) => s.dts / CLOCK));
     // a stream can announce audio that starts in a later segment
-    this.audio = audioFormat(audio) || ((demux.a || demux).audioPid >= 0 ? await this._findAudio(signal) : null);
+    this.audio = audioFormat(audio) || (audioPid >= 0 ? await this._findAudio(signal) : null);
     const min = (list) => list.reduce((m, s) => Math.min(m, s.pts), Infinity);
     this._base = this.o.origin !== undefined ? this.o.origin * CLOCK : Math.min(min(video), min(inPlace(audio)));
     this.origin = this._base / CLOCK;
@@ -251,7 +258,7 @@ export class HlsTsSource {
 
   async _segment(s, signal) {
     const { fetch, retries, stallMs, backoffMs } = this.o;
-    const { bytes } = await fetchBytes(s.url, { fetch, retries, stallMs, backoffMs, signal, range: s.range || undefined, exact: true });
+    const { bytes } = await fetchBytes(s.url, { fetch, retries, stallMs, backoffMs, signal, range: s.range || undefined, exact: true, pulse: this._pulse });
     if (!isTs(bytes)) throw new DownloadError(`Not an MPEG-TS segment: ${cleanUrl(s.url)}`, { code: 'bad_segment', url: s.url });
     return bytes;
   }
@@ -282,6 +289,7 @@ export class HlsTsSource {
     const times = videoTimes();
     const emit = (video, audio) => {
       const outV = [], outA = [];
+      if (video.length) this.video ||= { timescale: CLOCK }; // a picture nothing announced
       for (const s of video) {
         const step = lastDts === null ? 0 : s.dts - base - lastDts;
         if (step > 0 && step <= JUMP_AHEAD) delta = step; // (below 1 fps a frame lasts seconds)
@@ -306,7 +314,7 @@ export class HlsTsSource {
       const first = pendingVideo.length ? pendingVideo.reduce((m, s) => Math.min(m, s.pts), Infinity)
         : pendingAudio.length ? pendingAudio[0].pts : null;
       if (first === null) return;
-      base = first - Math.max(0, this.video ? videoEnd : audioEnd);
+      base = first - Math.max(0, this.video && audioEnd - videoEnd < CLOCK ? videoEnd : audioEnd); // (sound that goes on well after the picture is not cut off)
       rebase = false;
       lastDts = null;
     };
@@ -320,14 +328,14 @@ export class HlsTsSource {
     for await (const { s, bytes } of prefetchOrdered(this.segments, load, { concurrency, maxAhead, maxBytes, sizeOf: (r) => r.bytes.length, signal })) {
       const ready = { video: [], audio: [] };
       const move = (batch) => {
-        pendingVideo.push(...batch.video);
-        pendingAudio.push(...batch.audio);
+        for (const v of batch.video) pendingVideo.push(v); // (spread, an hour of sound is too many arguments)
+        for (const a of batch.audio) pendingAudio.push(a);
         if (rebase) settle(false);
         if (rebase) return;
         const r = emit(pendingVideo, pendingAudio);
         pendingVideo = []; pendingAudio = [];
-        ready.video.push(...r.video);
-        ready.audio.push(...r.audio);
+        for (const v of r.video) ready.video.push(v);
+        for (const a of r.audio) ready.audio.push(a);
       };
       if (s.discontinuity && s !== this.segments[0]) { // (there is nothing before the first one to join)
         demux.flush();
@@ -341,7 +349,7 @@ export class HlsTsSource {
       }
       const size = bytes.length;
       demux.push(bytes, s.sound);
-      free(bytes);
+      if (!this.o.fetch) free(bytes); // (a host's own fetch may keep them)
       const batch = demux.take();
       batch.video = times.push(batch.video, false);
       if (!rebase && lastDts !== null && batch.video.length) {
@@ -351,9 +359,11 @@ export class HlsTsSource {
           const d = v.dts - base - prev;
           return d < -JUMP_BACK || d > JUMP_AHEAD;
         });
-        if (k >= 0) {
-          const at = batch.video[k].dts;
-          const prevDts = k ? batch.video[k - 1].dts : lastDts + base;
+        const at = batch.video[k]?.dts;
+        const prevDts = k ? batch.video[k - 1]?.dts : lastDts + base;
+        // no picture for a while, if that is where the playlist has this segment; else the clock jumped
+        const off = (batch.video.at(-1).dts - base) / CLOCK - s.endTime;
+        if (k >= 0 && Math.abs(off) >= Math.abs(off - (at - prevDts) / CLOCK)) {
           const near = (p) => Math.abs(p - at) < Math.abs(p - prevDts);
           this.warnings.push(`The timestamps jump near ${Math.round(Math.max(0, videoEnd) / CLOCK)} s without a discontinuity tag.`);
           move({ video: batch.video.slice(0, k), audio: batch.audio.filter((a) => !near(a.pts)) });
@@ -369,8 +379,8 @@ export class HlsTsSource {
     }
     demux.flush();
     const tail = demux.take();
-    pendingVideo.push(...times.push(tail.video, true));
-    pendingAudio.push(...tail.audio);
+    for (const v of times.push(tail.video, true)) pendingVideo.push(v);
+    for (const a of tail.audio) pendingAudio.push(a);
     if (rebase) settle(true);
     const r = emit(pendingVideo, pendingAudio);
     if (r.video.length || r.audio.length) yield { ...r, bytes: 0 };

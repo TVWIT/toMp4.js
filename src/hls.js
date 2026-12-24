@@ -4,16 +4,16 @@
  */
 import { fetchBytes, prefetchOrdered } from './stream/fetch.js';
 
-/** Fetch every segment, a dozen at a time and with retries: a recording has thousands. */
+/** Fetch every segment, six at a time and with retries: a recording has thousands. */
 async function fetchSegments(segments, onSegment = () => {}) {
   const get = (url, init) => fetch(url, { ...init, credentials: 'same-origin' });
-  const out = [];
+  const out = [], pulse = {};
   const load = async (seg, signal) => {
-    const { bytes } = await fetchBytes(seg.url || seg, { signal, fetch: get });
+    const { bytes } = await fetchBytes(seg.url || seg, { signal, fetch: get, pulse });
     onSegment();
     return bytes;
   };
-  for await (const bytes of prefetchOrdered(segments, load, { concurrency: 12, maxAhead: Infinity, maxBytes: Number.MAX_SAFE_INTEGER })) out.push(bytes);
+  for await (const bytes of prefetchOrdered(segments, load, { concurrency: 6, maxAhead: Infinity, maxBytes: Number.MAX_SAFE_INTEGER })) out.push(bytes);
   return out;
 }
 
@@ -357,7 +357,8 @@ function resolveAudioRendition(stream, variant) {
   const renditions = stream.audioRenditions;
   if (!renditions || renditions.length === 0) return null;
   const grp = variant && variant.audioGroup;
-  return renditions.find(a => grp && a.groupId === grp)
+  return renditions.find(a => grp && a.groupId === grp && a.isDefault)
+      || renditions.find(a => grp && a.groupId === grp)
       || renditions.find(a => a.isDefault)
       || renditions[0];
 }
@@ -488,7 +489,12 @@ async function downloadHls(source, options = {}) {
     const rendition = resolveAudioRendition(stream, stream.selected);
     if (rendition) {
       log(`Fetching demuxed audio group: ${rendition.name || rendition.groupId || 'audio'}...`);
-      combined._hlsAudioData = await downloadMediaSegments(rendition.url, options); // fails rather than give a silent file
+      try {
+        combined._hlsAudioData = await downloadMediaSegments(rendition.url, options);
+      } catch (e) {
+        if (stream.selected.audioGroup) throw e; // the variant has no sound of its own: no silent file
+        log(`Audio rendition fetch failed (${e.message}); continuing with the variant's own audio`);
+      }
     }
   }
 

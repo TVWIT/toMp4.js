@@ -35,12 +35,13 @@ export function throwIfAborted(signal) {
   if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException('Cancelled', 'AbortError');
 }
 
-/** Resolve after `ms`, when the browser is back online, or reject on abort. */
+/** Resolve after `ms`, once the browser is online, or reject on abort. */
 function pause(ms, signal) {
   return new Promise((resolve, reject) => {
-    const done = (fn) => () => { clearTimeout(t); signal?.removeEventListener('abort', abort); fn(); };
+    const done = (fn) => () => { clearTimeout(t); signal?.removeEventListener('abort', abort); globalThis.removeEventListener?.('online', resume); fn(); };
     const abort = done(() => reject(signal.reason instanceof Error ? signal.reason : new DOMException('Cancelled', 'AbortError')));
-    const t = setTimeout(done(resolve), ms);
+    const resume = done(resolve);
+    const t = setTimeout(() => { if (globalThis.navigator?.onLine === false) globalThis.addEventListener('online', resume); else resume(); }, ms);
     signal?.addEventListener('abort', abort, { once: true });
   });
 }
@@ -57,23 +58,29 @@ const RETRYABLE = (s) => s === 408 || s === 425 || s === 429 || s >= 500;
  * @param {AbortSignal} [o.signal]
  * @param {number} [o.retries=6]
  * @param {number} [o.stallMs=30000] give up on an attempt that sends nothing for this long
+ * @param {{at?: number}} [o.pulse] shared by requests that go out together: on a slow line one can wait long
+ *   for its turn, and none has stalled while any of them still gets data
  * @param {number} [o.backoffMs=500] first delay; doubles, at most 15 s
  * @param {typeof fetch} [o.fetch]
  * @returns {Promise<{bytes: Uint8Array, total: number|null}>} total: the file's size, with a range
  */
 export async function fetchBytes(url, o = {}) {
-  const { range, exact = false, signal, retries = 6, stallMs = 30000, backoffMs = 500 } = o;
+  const { range, exact = false, signal, retries = 6, stallMs = 30000, backoffMs = 500, pulse = {} } = o;
   const doFetch = o.fetch || globalThis.fetch;
   for (let attempt = 0; ; attempt++) {
     throwIfAborted(signal);
     const ctl = new AbortController();
     const onAbort = () => ctl.abort(signal.reason);
     signal?.addEventListener('abort', onAbort, { once: true });
-    let timer;
-    const alive = () => { clearTimeout(timer); timer = setTimeout(() => ctl.abort(new Error('stalled')), stallMs); };
+    let timer, last = performance.now();
+    const alive = () => { last = pulse.at = performance.now(); };
+    const watch = () => {
+      const quiet = performance.now() - Math.max(last, pulse.at || 0);
+      if (quiet >= stallMs - 1) ctl.abort(new Error('stalled')); else timer = setTimeout(watch, stallMs - quiet);
+    };
     let failure, body, reader;
     try {
-      alive();
+      watch();
       const res = await doFetch(url, {
         signal: ctl.signal, credentials: 'omit',
         ...(range ? { headers: { Range: `bytes=${range[0]}-${range[1]}` } } : {}),
@@ -132,7 +139,7 @@ export async function fetchBytes(url, o = {}) {
       if (chunks.length === 1) return { bytes: chunks[0], total };
       const out = new Uint8Array(n);
       let p = 0;
-      for (const c of chunks) { out.set(c, p); p += c.length; free(c); }
+      for (const c of chunks) { out.set(c, p); p += c.length; if (!o.fetch) free(c); }
       return { bytes: out, total };
     } catch (err) {
       throwIfAborted(signal);

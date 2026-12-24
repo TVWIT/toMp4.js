@@ -172,7 +172,7 @@ button.onclick = async () => {
 ```
 
 - H.264 with AAC or MP3 in MPEG-TS segments, the audio in them or in a rendition of its own (`#EXT-X-MEDIA`). Nothing is re-encoded.
-- Failed and stalled requests are retried. What cannot be fetched is an error, never a file with a hole or without sound.
+- Failed and stalled requests are retried. What cannot be fetched is an error, never a file with a hole. If the recording itself has no sound, or sound that starts late or ends early, `warnings` in the result says so.
 - `quality` picks the variant (default `'highest'`). `maxBytes` is how much media may wait in memory (default 16 MB).
 - Not supported: live, encrypted or fMP4 HLS; HEVC in TS.
 
